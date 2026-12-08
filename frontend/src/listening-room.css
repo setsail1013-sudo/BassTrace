@@ -1,0 +1,359 @@
+/* Full-bleed listening room. The workbench shell stays underneath until a song opens. */
+.workbench-shell.is-facade-hidden {
+  visibility: hidden;
+  pointer-events: none;
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+.workbench-shell.is-expanding {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  overflow: hidden;
+  background: #F3F1EC;
+  visibility: visible;
+  pointer-events: none;
+}
+
+.listening-room {
+  --room-bg: #F3F1EC;
+  --room-navy: #0B2756;
+  --room-muted: #626268;
+  --room-cover: #E8E4DC;
+  --room-ease: cubic-bezier(.2, .7, .2, 1);
+  --room-open: cubic-bezier(0.22, 1, 0.36, 1);
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  background: var(--room-bg);
+  color: #1D1D1F;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "Segoe UI", sans-serif;
+  overflow: hidden;
+}
+.listening-room.is-dim { opacity: 0; transition: opacity .32s var(--room-open); }
+
+.room-stage {
+  position: relative;
+  z-index: 2;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 48px 6vw 12px;
+}
+.room-wall {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 22px;
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 16px 12px 8px;
+  scroll-padding: 24px;
+}
+.room-cover {
+  position: relative;
+  flex: 0 0 auto;
+  width: 150px;
+  height: 150px;
+  padding: 0;
+  border: 1px solid rgba(11, 39, 86, .08);
+  border-radius: 3px;
+  background: var(--room-cover);
+  box-shadow: 0 10px 22px rgba(11, 39, 86, .10);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform .25s var(--room-ease), box-shadow .25s ease;
+}
+.room-cover .cover-title {
+  color: var(--room-navy);
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+  padding: 0 12px 6px;
+  word-break: break-all;
+}
+.room-cover::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 6px;
+  background: var(--spine, var(--room-navy));
+  border-radius: 0 0 3px 3px;
+}
+.room-cover:hover,
+.room-cover[aria-selected="true"] {
+  transform: translateY(-8px);
+  box-shadow: 0 16px 28px rgba(11, 39, 86, .14);
+}
+.room-cover[aria-selected="true"] { outline: 2px solid #0B2756; outline-offset: 3px; }
+.room-cover:focus-visible { outline: 2px solid #0B2756; outline-offset: 3px; }
+
+.room-caption {
+  margin: 18px 0 0;
+  min-height: 1.4em;
+  color: var(--room-navy);
+  font-size: 20px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.room-rack {
+  position: relative;
+  z-index: 2;
+  padding: 8px 32px 0;
+}
+.room-spines {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 6px;
+  min-height: 180px;
+  padding: 16px 12px 0;
+  overflow-x: auto;
+}
+.room-shelf {
+  height: 14px;
+  margin: 0 16px 28px;
+  background: linear-gradient(180deg, #E8E3D8, #E3DED3);
+  border-top: 1px solid #D6D0C3;
+  border-radius: 2px;
+  box-shadow: 0 10px 18px rgba(11, 39, 86, .08);
+}
+.room-spine {
+  position: relative;
+  flex: 0 0 auto;
+  width: 40px;
+  min-width: 28px;
+  height: min(232px, 34vh);
+  border: 0;
+  border-radius: 3px 3px 1px 1px;
+  background: var(--spine);
+  color: var(--spine-fg, #fff);
+  cursor: pointer;
+  padding: 14px 0 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  box-shadow: inset 3px 0 0 rgba(255, 255, 255, .10), inset -3px 0 0 rgba(0, 0, 0, .12), 0 6px 14px rgba(11, 39, 86, .10);
+  transition: transform .22s var(--room-ease), box-shadow .22s ease;
+  outline-offset: 3px;
+}
+.room-spine .spine-title {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .12em;
+  line-height: 1;
+  margin-top: 10px;
+  max-height: 150px;
+}
+.room-spine:hover,
+.room-spine[aria-selected="true"] { transform: translateY(-8px); }
+.room-spine[aria-selected="true"] { outline: 2px solid #0B2756; }
+.room-spine:focus-visible { outline: 2px solid #0B2756; }
+
+.room-empty {
+  position: relative;
+  z-index: 2;
+  margin: auto;
+  padding: 24px;
+  text-align: center;
+}
+.room-empty button {
+  color: #626268;
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.listening-room .room-empty button,
+.listening-room .room-empty button:hover,
+.listening-room .room-empty button:focus-visible {
+  color: #626268;
+}
+
+/* Distant silhouettes. Always under the spines, never clickable, never wider than 18vw. */
+.room-decor {
+  position: absolute;
+  bottom: 5vh;
+  width: min(16vw, 18%);
+  max-width: 18vw;
+  opacity: 0.28;
+  pointer-events: none;
+  z-index: 0;
+  color: #0B2756;
+}
+.room-chair { left: 1.5vw; height: 24vh; }
+.room-chair .back {
+  position: absolute;
+  left: 18%;
+  right: 16%;
+  top: 0;
+  height: 52%;
+  border: 7px solid currentColor;
+  border-bottom: 0;
+  border-radius: 46% 46% 0 0;
+}
+.room-chair .seat {
+  position: absolute;
+  left: 4%;
+  right: 2%;
+  top: 48%;
+  height: 12%;
+  background: currentColor;
+  border-radius: 3px 8px 3px 3px;
+}
+.room-chair .leg {
+  position: absolute;
+  top: 58%;
+  bottom: 0;
+  width: 4px;
+  background: currentColor;
+}
+.room-chair .leg.a { left: 22%; transform: rotate(8deg); }
+.room-chair .leg.b { right: 18%; transform: rotate(-8deg); }
+.room-table { right: 1.5vw; height: 12vh; }
+.room-table .plinth {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 46%;
+  background: currentColor;
+  border-radius: 3px;
+}
+.room-table .platter {
+  position: absolute;
+  left: 8%;
+  bottom: 28%;
+  width: 58%;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 7px solid currentColor;
+  box-sizing: border-box;
+}
+.room-table .arm {
+  position: absolute;
+  right: 14%;
+  bottom: 42%;
+  width: 28%;
+  height: 4px;
+  background: currentColor;
+  transform: rotate(-24deg);
+  transform-origin: right center;
+}
+
+.room-fly {
+  position: fixed;
+  z-index: 70;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+.room-fly .vinyl,
+.room-fly .sleeve { position: absolute; inset: 0; }
+.room-fly .vinyl {
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 50% 50%,
+      #E8E4DC 0 15%,
+      #0B2756 15% 16.2%,
+      #141414 16.2% 22%,
+      #1d1d1d 22% 22.6%, #141414 22.6% 30%,
+      #1d1d1d 30% 30.6%, #141414 30.6% 38%,
+      #1d1d1d 38% 38.6%, #141414 38.6% 46%,
+      #1d1d1d 46% 46.6%, #141414 46.6% 54%,
+      #1d1d1d 54% 54.6%, #141414 54.6% 62%,
+      #1d1d1d 62% 62.6%, #141414 62.6% 100%);
+  box-shadow: 0 18px 40px rgba(11, 39, 86, .18);
+}
+.room-fly .label {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  color: var(--room-navy, #0B2756);
+  text-align: center;
+  padding: 0 38%;
+  line-height: 1.35;
+  overflow: hidden;
+}
+.room-fly .sleeve {
+  background: var(--room-cover, #E8E4DC);
+  border-radius: 4px;
+  box-shadow: 0 22px 44px rgba(11, 39, 86, .16), inset 0 0 0 1px rgba(11, 39, 86, .06);
+  display: grid;
+  place-items: center;
+  transform-origin: left center;
+  z-index: 1;
+}
+.room-fly .sleeve .cover-title {
+  font-size: 20px;
+  font-weight: 600;
+  color: #0B2756;
+  text-align: center;
+  padding: 0 28px;
+  line-height: 1.45;
+  word-break: break-all;
+}
+.room-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: default;
+}
+.room-toast {
+  position: fixed;
+  left: 50%;
+  top: 24px;
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: min(560px, calc(100vw - 32px));
+  background: #fff;
+  color: #1D1D1F;
+  border: 1px solid #E2B9A6;
+  border-left: 4px solid #9A3E12;
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  box-shadow: 0 14px 30px rgba(11, 39, 86, .14);
+}
+.room-toast strong { color: #9A3E12; font-weight: 600; }
+
+@media (max-width: 720px) {
+  .room-cover { width: 112px; height: 112px; }
+  .room-wall { gap: 14px; }
+  .room-spine { width: 32px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .listening-room,
+  .listening-room *,
+  .listening-room *::before,
+  .listening-room *::after,
+  .room-decor,
+  .room-decor * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
