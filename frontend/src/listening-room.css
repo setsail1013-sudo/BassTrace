@@ -1,0 +1,194 @@
+/* Photographic listening room. The 1280×720 stage scales to the viewport.
+   Chair, turntable, table, spines, and top labels live in the background image. */
+.workbench-shell.is-facade-hidden {
+  visibility: hidden;
+  pointer-events: none;
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+.workbench-shell.is-expanding {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  overflow: hidden;
+  background: #F3F1EC;
+  visibility: visible;
+  pointer-events: none;
+}
+
+.listening-room {
+  --room-open: cubic-bezier(0.22, 1, 0.36, 1);
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  background: #f4efe6;
+  overflow: hidden;
+}
+.listening-room.is-dim { opacity: 0; }
+
+.room-frame {
+  position: relative;
+  width: min(100vw, calc(100vh * 1280 / 720));
+  aspect-ratio: 1280 / 720;
+  overflow: hidden;
+}
+.room-bg,
+.room-shadow {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  user-select: none;
+}
+.room-bg { z-index: 0; }
+.room-shadow { z-index: 1; }
+
+/* Resting pose from the designer stack: vinyl (594, 137), cover (463, 129). */
+.room-vinyl {
+  position: absolute;
+  z-index: 2;
+  left: 46.40625%;
+  top: 19.0277778%;
+  width: 18.828125%;
+  height: 33.4722222%;
+  pointer-events: none;
+  user-select: none;
+}
+.room-cover {
+  position: absolute;
+  z-index: 3;
+  left: 36.171875%;
+  top: 17.9166667%;
+  width: 20.15625%;
+  height: 35.6944444%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  line-height: 0;
+  cursor: pointer;
+}
+.room-cover img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+.room-frame.is-flying .room-vinyl,
+.room-frame.is-flying .room-cover { visibility: hidden; }
+.room-frame[data-view="wall"] .room-vinyl { transform: translateX(-46.473029%); }
+
+.room-hit {
+  position: absolute;
+  z-index: 4;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: transparent;
+  cursor: pointer;
+}
+.room-hit-wall { left: 46.09375%; top: 4.1666667%; width: 4.0625%; height: 4.1666667%; }
+.room-hit-shelf { left: 51.171875%; top: 4.1666667%; width: 3.75%; height: 4.1666667%; }
+.room-hit-library { left: 88.28125%; top: 4.0277778%; width: 3.75%; height: 4.4444444%; }
+.room-hit-lists { left: 93.59375%; top: 4.0277778%; width: 3.90625%; height: 4.4444444%; }
+.room-hit[aria-pressed="true"] { outline: none; }
+
+.room-spines {
+  position: absolute;
+  z-index: 4;
+  left: 23.90625%;
+  top: 62.7777778%;
+  width: 53.046875%;
+  height: 13.8888889%;
+  display: flex;
+  align-items: stretch;
+  background: transparent;
+}
+.room-spine {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: transparent;
+  cursor: pointer;
+}
+.room-spine .spine-title {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  writing-mode: vertical-rl;
+}
+
+.room-empty {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  top: 42%;
+  transform: translate(-50%, -50%);
+  margin: 0;
+}
+.room-empty button {
+  color: #626268;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+}
+.listening-room .room-empty button,
+.listening-room .room-empty button:hover,
+.listening-room .room-empty button:focus-visible { color: #626268; }
+
+.room-fly {
+  position: fixed;
+  z-index: 70;
+  pointer-events: none;
+  overflow: visible;
+}
+.room-fly .fly-vinyl,
+.room-fly .fly-sleeve { position: absolute; }
+.room-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  background: transparent;
+  border: 0;
+  padding: 0;
+}
+.room-toast {
+  position: fixed;
+  left: 50%;
+  top: 24px;
+  transform: translateX(-50%);
+  z-index: 90;
+  max-width: min(560px, calc(100vw - 32px));
+  background: #fff;
+  color: #1D1D1F;
+  border: 1px solid #E2B9A6;
+  border-left: 4px solid #9A3E12;
+  border-radius: 10px;
+  padding: 12px 16px;
+  font-size: 14px;
+  line-height: 1.5;
+  box-shadow: 0 14px 30px rgba(11, 39, 86, .14);
+}
+.room-toast strong { color: #9A3E12; font-weight: 600; }
+
+@media (prefers-reduced-motion: reduce) {
+  .listening-room,
+  .listening-room *,
+  .listening-room *::before,
+  .listening-room *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}

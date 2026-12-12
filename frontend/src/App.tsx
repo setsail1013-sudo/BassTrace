@@ -25,7 +25,8 @@ import { readScoreStyle, scoreStyleVariables, scorePageCss, DEFAULT_SCORE_STYLE 
 import { topEvents, topEventAt, topEventTime, topEventLabel, copySectionTop } from './top-track';
 import { resampleBeatTimes } from './tempo';
 import { AccountEntry } from './AccountPanel';
-import { HomePage } from './HomePage';
+import { ListeningRoom, type ShellPhase } from './ListeningRoom';
+import { roomCatalog, shouldReload } from './room';
 import LyricAlignment, { type LyricAlignmentOptions } from './LyricAlignment';
 import './lyric-alignment.css';
 import { Music2, Library, Upload, Download, Plus, ChevronDown, ChevronRight, Play, Pause, SkipBack, Repeat2, Volume2, Headphones, WandSparkles, SlidersHorizontal, Check, X, Save, CircleHelp, Clock3, FileText, Pencil, Trash2, LoaderCircle, AlertCircle, FolderOpen, RotateCcw, LockKeyhole } from 'lucide-react';
@@ -73,6 +74,10 @@ function App() {
   const dirtyRef = useRef(false);
   const editVersion = useRef(0);
   const [nav, setNav] = useState<'home'|'studio'|'score'|'library'>('home');
+  const [roomMode, setRoomMode] = useState<'facade'|'pull'|'expand'|'bench'>('facade');
+  const shellRef = useRef<HTMLDivElement>(null);
+  const projectRef = useRef<Project | null>(null);
+  projectRef.current = project;
   const [mode, setMode] = useState<Mode>('chart');
   const [degree, setDegree] = useState(false);
   const pdf=usePdfExport(project,mode,degree);
@@ -107,10 +112,24 @@ function App() {
   usePageMotion(nav);
   const message = (text: string) => { setToast(text); setTimeout(() => setToast(''), 4200); };
 
+  function applyLoaded(next: Project) {
+    setEmptyLibrary(false);
+    analysisBase.current=next.analysis.state==='running'?next:null; setProject(next); localStorage.setItem('basschart.active-project',next.id); resetHistory(); setBassEnhanced(true); setStagedLyrics(null);setLoopA(null); setDirty(false); dirtyRef.current = false; setTime(0); setLoop(null); setMix({original: next.stems.some(s=>s.id==='bass'&&s.available)?0:1, bass: next.stems.some(s=>s.id==='bass'&&s.available)?1:0, drums: 0, vocals: 0, other: 0}); setMode('chart');
+  }
   async function load(id = 'demo') {
     if(!id){setProject(null);setEmptyLibrary(true);setBusy(false);return;}setEmptyLibrary(false);
-    try { setBusy(true); setError(''); pause(); const next = await api<Project>(`/api/projects/${id}`); analysisBase.current=next.analysis.state==='running'?next:null; setProject(next); localStorage.setItem('basschart.active-project',next.id); resetHistory(); setBassEnhanced(true); setStagedLyrics(null);setLoopA(null); setDirty(false); dirtyRef.current = false; setTime(0); setLoop(null); setMix({original: next.stems.some(s=>s.id==='bass'&&s.available)?0:1, bass: next.stems.some(s=>s.id==='bass'&&s.available)?1:0, drums: 0, vocals: 0, other: 0}); setMode('chart'); setProjects(await api<Project[]>('/api/projects')); } catch (e) { setError(String(e)); } finally { setBusy(false); }
+    try { setBusy(true); setError(''); pause(); applyLoaded(await api<Project>(`/api/projects/${id}`)); setProjects(await api<Project[]>('/api/projects')); } catch (e) { setError(String(e)); } finally { setBusy(false); }
   }
+  function go(page:'home'|'score'|'library'){setNav(page);setRoomMode(page==='home'?'facade':'bench');}
+  function onShell(phase:ShellPhase){if(phase==='pull'){setRoomMode('pull');setNav('score');}else if(phase==='expand')setRoomMode('expand');else if(phase==='facade'){setRoomMode('facade');setNav('home');}else setRoomMode('bench');}
+  async function prepareFacadeOpen(id:string,isCancelled:()=>boolean){
+    if(isCancelled())return 'cancelled' as const;
+    if(projectRef.current?.id===id)return 'same' as const;
+    if(dirtyRef.current){const saved=await save(false);if(isCancelled())return 'cancelled' as const;if(!saved||dirtyRef.current)throw new Error('仍有新的编辑，请保存后再切换工程');}
+    try{const next=await api<Project>(`/api/projects/${id}`);if(isCancelled())return 'cancelled' as const;return next;}
+    catch(error){if(isCancelled())return 'cancelled' as const;const message=error instanceof Error?error.message:String(error);if(/Failed to fetch|NetworkError|Load failed/i.test(message))throw new Error('本地服务没有响应');throw error instanceof Error?error:new Error(message);}
+  }
+  function commitFacadeOpen(next:Project){if(!shouldReload({same:projectRef.current?.id===next.id,cancelled:false,failed:false}))return;pause();applyLoaded(next);void api<Project[]>('/api/projects').then(setProjects).catch(()=>{});}
   useEffect(() => { void api<Project[]>('/api/projects').then(items=>{const remembered=localStorage.getItem('basschart.active-project');return load(items.find(item=>item.id===remembered)?.id||items.find(item=>!item.isDemo)?.id||(items.length?'demo':''));}).catch(()=>void load()); void api<Health>('/api/health').then(setHealth).catch(() => {}); }, []);
   useEffect(() => {
     if(!p)return;
@@ -206,13 +225,15 @@ function App() {
     frame.srcdoc=exportThreeTrackHtml(p,mode,degree);document.body.append(frame);
   }
   function pause() { auditionEnd.current=null; Object.values(audio.current).forEach(a=>a.pause()); setPlaying(false); }
+  const pauseRef=useRef(pause);pauseRef.current=pause;
+  useEffect(()=>{if(roomMode==='facade')pauseRef.current();},[roomMode]);
   function seek(t: number) { if(!p) return; auditionEnd.current=null; const next = Math.max(0, Math.min(p.duration, t)); Object.values(audio.current).forEach(a=>{if(Number.isFinite(next))a.currentTime=next;}); setTime(next); }
   async function play(from?:number) { if(!p) return; auditionEnd.current=null;if(from!==undefined)seek(from);else {if(time>=p.duration)seek(loop?.[0]??0);if(loop&&(time<loop[0]||time>=loop[1]))seek(loop[0]);} try { await Promise.all(Object.entries(audio.current).filter(([id])=>id==='original'||(mix[id]??0)>0).map(([id,a])=>{a.volume=Math.min(1,(mix[id]??0)*volume); a.playbackRate=speed; return a.play();})); setPlaying(true); }catch{pause();message('音频播放失败，请检查导入文件或音轨是否可用');} }
   async function audition(start:number,end:number){if(!p||end<=start)return;pause();setLoop(null);seek(start);auditionEnd.current=end;try{await Promise.all(Object.entries(audio.current).filter(([id])=>id==='original'||(mix[id]??0)>0).map(([id,a])=>{a.volume=Math.min(1,(mix[id]??0)*volume);a.playbackRate=speed;return a.play();}));setPlaying(true);}catch{pause();message('片段试听失败，请检查音轨是否可用');}}
   function markLoopB(){if(loopA===null){message('先在起点点击 A，再移动到终点点击 B');return;}if(time<=loopA+.01){message('B 点需要晚于 A 点');return;}setLoop([loopA,time]);seek(loopA);message('已设置 A–B 循环');}
   function toggleLoop(section?: Section) { if(!p) return; if(section){const a=positionToTime(p,section.startBar,1), b=Math.min(p.duration,positionToTime(p,section.endBar+1,1)); setLoop([Math.max(0,a),b]); seek(a);}else setLoop(loop?null:[0,p.duration]); }
-  async function switchProject(id:string) { if(dirtyRef.current && !await save())return; if(dirtyRef.current){message('仍有新的编辑，请保存后再切换工程');return;} await load(id); setNav('score'); }
-  async function upload(file?:File,source:AnalysisSource='original') { if(!file)return; if(dirtyRef.current && !await save())return; pause(); setBusy(true); try{const form=new FormData();form.append('file',file);let next=await api<Project>('/api/projects/upload',{method:'POST',body:form});if(stagedLyrics){const raw=stagedLyrics.raw;const timed=/\[\d+:\d+(?:[.:]\d+)?\]/.test(raw);const lines=raw.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);const lyrics=timed?parseLrc(raw,next.duration):packTxtLyrics(next,raw,lyricImportOptions(),uid);next=await api<Project>(`/api/projects/${next.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({...next,lyrics:lyrics.map(line=>({...line,source:'manual',locked:timed})),lyricsOriginal:raw})});}setProject(next);localStorage.setItem('basschart.active-project',next.id);setMode('chart');setMix({original:1,bass:0,drums:0,vocals:0,other:0});setStagedLyrics(null);setLoopA(null);resetHistory();setTime(0);setLoop(null);setDirty(false);dirtyRef.current=false;setNav('score');setProjects(await api<Project[]>('/api/projects'));setBassEnhanced(true);setModal(null);message('已导入，正在准备贝斯分离与音名分析');try{analysisBase.current=next;next=await api<Project>(`/api/projects/${next.id}/analyze`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source,separate:false,transcribe:false})});setProject(next);}catch(analysisError){message(`音频已保存；${String(analysisError)}`);setModal('analysis');}}catch(e){message(String(e));}finally{setBusy(false);if(fileInput.current)fileInput.current.value='';} }
+  async function switchProject(id:string) { if(dirtyRef.current && !await save())return; if(dirtyRef.current){message('仍有新的编辑，请保存后再切换工程');return;} await load(id); go('score'); }
+  async function upload(file?:File,source:AnalysisSource='original') { if(!file)return; if(dirtyRef.current && !await save())return; pause(); setBusy(true); try{const form=new FormData();form.append('file',file);let next=await api<Project>('/api/projects/upload',{method:'POST',body:form});if(stagedLyrics){const raw=stagedLyrics.raw;const timed=/\[\d+:\d+(?:[.:]\d+)?\]/.test(raw);const lines=raw.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);const lyrics=timed?parseLrc(raw,next.duration):packTxtLyrics(next,raw,lyricImportOptions(),uid);next=await api<Project>(`/api/projects/${next.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({...next,lyrics:lyrics.map(line=>({...line,source:'manual',locked:timed})),lyricsOriginal:raw})});}setProject(next);localStorage.setItem('basschart.active-project',next.id);setMode('chart');setMix({original:1,bass:0,drums:0,vocals:0,other:0});setStagedLyrics(null);setLoopA(null);resetHistory();setTime(0);setLoop(null);setDirty(false);dirtyRef.current=false;go('score');setProjects(await api<Project[]>('/api/projects'));setBassEnhanced(true);setModal(null);message('已导入，正在准备贝斯分离与音名分析');try{analysisBase.current=next;next=await api<Project>(`/api/projects/${next.id}/analyze`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source,separate:false,transcribe:false})});setProject(next);}catch(analysisError){message(`音频已保存；${String(analysisError)}`);setModal('analysis');}}catch(e){message(String(e));}finally{setBusy(false);if(fileInput.current)fileInput.current.value='';} }
   async function importJson(file?:File) { if(!file||!p)return; try{const value=JSON.parse(await file.text()); if(!value.title||!Array.isArray(value.chords)||!Array.isArray(value.lyrics)||!Array.isArray(value.sections))throw new Error('不是有效的 BassTrace / BassChart 工程'); const imported={...p,...value,manualFills:value.manualFills??[],id:p.id,revision:p.revision,stems:p.stems,duration:p.duration,analysis:p.analysis,isDemo:p.isDemo}; const validated=await api<Project>(`/api/projects/${p.id}`,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(imported)}); setProject(validated);resetHistory();setDirty(false);dirtyRef.current=false;message('谱面已验证并保存，音频使用当前工程'); }catch(e){message(String(e));}finally{if(jsonInput.current)jsonInput.current.value='';} }
   async function analyze(source:AnalysisSource,separate:boolean){ if(!p)return; const current=dirty?await save():p;if(!current)return;try{analysisBase.current=current;const next=await api<Project>(`/api/projects/${p.id}/analyze`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({source,separate,transcribe:false})});setProject(next);setMode('chart');if(source==='bass'||source==='uploaded_bass')setMix({original:0,bass:1,drums:0,vocals:0,other:0});setModal(null);}catch(e){message(String(e));} }
   function drop(e:DragEvent<HTMLElement>,bar:number){if(!p)return;e.preventDefault();const rect=e.currentTarget.getBoundingClientRect();const beat=Math.max(1,Math.min(beatsPerBar(p)+.75,1+Math.round((e.clientX-rect.left)/rect.width*beatsPerBar(p)*4)/4));const [type,id]=e.dataTransfer.getData('text/plain').split(':');if(type==='chord')edit(v=>({...v,chords:v.chords.map(c=>c.id===id?{...c,bar,beat,locked:true,source:'manual' as const}:c)}));if(type==='lyric'){const t=positionToTime(p,bar,beat);edit(v=>({...v,lyrics:v.lyrics.map(l=>l.id===id?{...l,start:t,end:Math.min(v.duration,t+l.end-l.start),locked:true,source:'manual' as const}:l)}));} }
@@ -235,7 +256,7 @@ function App() {
   async function runFeature(kind:'key'|'chords'|'backing'){if(!p)return;const current=dirtyRef.current?await save(false):p;if(!current||dirtyRef.current)return;try{analysisBase.current=current;const next=await api<Project>(`/api/projects/${p.id}/features/${kind}`,{method:'POST'});setProject(next);message(kind==='backing'?'正在生成无贝斯伴奏':'分析任务已开始');}catch(e){message(String(e));}}
   function requestDelete(target:Project){setDeleteTarget(target);setModal('deleteSong');}
   async function deleteSong(){if(!deleteTarget||busy)return;const target=deleteTarget;setBusy(true);try{if(p?.id===target.id&&dirtyRef.current){if(!await save(false)||dirtyRef.current)return;}const r=await fetch(`/api/projects/${target.id}`,{method:'DELETE'});if(!r.ok){const body=await r.json();throw Error(body.detail||'删除失败');}setDeleteTarget(null);setModal(null);const list=await api<Project[]>('/api/projects');setProjects(list);await library.reload();if(p?.id===target.id){pause();Object.values(audio.current).forEach(a=>{a.pause();a.src='';});audio.current={};audioProject.current='';localStorage.removeItem('basschart.active-project');resetHistory();setDirty(false);dirtyRef.current=false;if(list.length)await load(list[0].id);else{setProject(null);setEmptyLibrary(true);}}message('歌曲已移入回收站');}catch(e){message(String(e));}finally{setBusy(false);}}
-  function restoredSong(next:Project){setProjects(items=>[next,...items.filter(i=>i.id!==next.id)]);void library.reload();if(!p){setProject(next);setEmptyLibrary(false);setNav('score');}message('歌曲已恢复');}
+  function restoredSong(next:Project){setProjects(items=>[next,...items.filter(i=>i.id!==next.id)]);void library.reload();if(!p){setProject(next);setEmptyLibrary(false);go('score');}message('歌曲已恢复');}
 
   function copyCurrentSection() {
     if (!p) return;
@@ -250,8 +271,8 @@ function App() {
     { id: 'history.undo', label: '撤销', keys: ['Ctrl+Z'], inInput: true, enabled: available, run: () => restore('undo') },
     { id: 'history.redo', label: '重做', keys: ['Ctrl+Shift+Z','Ctrl+Y'], inInput: true, enabled: available && historyState.redo > 0, run: () => restore('redo') },
     { id: 'project.audio', label: '导入歌曲', keys: ['Ctrl+O'], run: () => chooseAudio() },
-    {id:'library.createFolder',label:'新建文件夹',group:'曲库',enabled:library.ready&&!library.pending,run:()=>{library.setCreatingFolder(true);setNav('library');}},
-    {id:'library.createPlaylist',label:'新建歌单',group:'曲库',enabled:library.ready&&!library.pending,run:()=>{library.setCreating(true);setNav('library');}},
+    {id:'library.createFolder',label:'新建文件夹',group:'曲库',enabled:library.ready&&!library.pending,run:()=>{library.setCreatingFolder(true);go('library');}},
+    {id:'library.createPlaylist',label:'新建歌单',group:'曲库',enabled:library.ready&&!library.pending,run:()=>{library.setCreating(true);go('library');}},
     {id:'library.batchImport',enabled:library.ready,label:'批量导入音乐文件',group:'曲库',run:()=>openTransfer('audio')},
     {id:'library.restore',enabled:library.ready,label:'恢复曲库备份',group:'曲库',run:()=>openTransfer('restore')},
     {id:'library.export',enabled:library.ready,label:'导出当前曲库分类完整备份',group:'曲库',run:()=>openTransfer('export')},
@@ -261,16 +282,16 @@ function App() {
     { id: 'export.pdf', label: '下载大字 PDF', inDialog:true, enabled:!!p&&!pdf.busy, run:()=>void pdf.generate('download') },
     { id: 'export.pdfPreview', label: '预览 PDF', inDialog:true, enabled:!!p&&!pdf.busy, run:()=>void pdf.generate('preview') },
     { id: 'project.print', label: '浏览器打印 / 存为 PDF', keys: ['Ctrl+P'], inInput: true, inDialog: true, run: printChart },
-    ...(['home','score','library'] as const).map((page, i) => ({ id: `page.${page}`, label: ['打开首页','打开曲谱编辑','打开曲库'][i], keys: [`Alt+${i + 1}`], run: () => setNav(page) })),
+    ...(['home','score','library'] as const).map((page, i) => ({ id: `page.${page}`, label: ['打开首页','打开曲谱编辑','打开曲库'][i], keys: [`Alt+${i + 1}`], run: () => go(page) })),
     { id: 'song.rename', label: '修改曲名', run: renameSong },
     { id: 'song.info', label: '编辑歌曲信息', run: renameSong },
     { id: 'song.grid', label: '修改 BPM、拍号和首拍位置', keys: ['G'], run: () => setModal('grid') },
     { id: 'song.analysis', label: '分析贝斯音名与分离设置', enabled: available && !!p&&!featureRunning(p), run: () => setModal('analysis') },
-    ...(['Chord','Fill','Section'] as const).map((kind, i) => ({ id: `score.add${kind}`, label: [p?.topTrack==='bass'?'添加贝斯音名':'添加和弦','添加手写加花','添加段落'][i], keys: [['Shift+C'],['Shift+F'],['Shift+S']][i], enabled: available && (nav !== 'score' || mode !== 'chart'), run: () => { setNav('score'); setMode('chart'); requestAnimationFrame(() => { if (document.querySelector('.three-track-score')) invoke(`score.add${kind}`); }); } })),
+    ...(['Chord','Fill','Section'] as const).map((kind, i) => ({ id: `score.add${kind}`, label: [p?.topTrack==='bass'?'添加贝斯音名':'添加和弦','添加手写加花','添加段落'][i], keys: [['Shift+C'],['Shift+F'],['Shift+S']][i], enabled: available && (nav !== 'score' || mode !== 'chart'), run: () => { go('score'); setMode('chart'); requestAnimationFrame(() => { if (document.querySelector('.three-track-score')) invoke(`score.add${kind}`); }); } })),
     { id: 'song.transposeUp', label: '升高半音', keys: ['Alt+ArrowUp'], run: () => safeTranspose(1) },
     { id: 'song.transposeDown', label: '降低半音', keys: ['Alt+ArrowDown'], run: () => safeTranspose(-1) },
     { id: 'view.degree', label: '切换音名或和弦 / 级数', keys: ['D'], run: () => {if(p?.keyAnalysis?.confirmed||p?.keyAnalysis?.detectedKey||p?.isDemo)setDegree(v=>!v);else message('请先识别或人工确认调性');} },
-    { id: 'view.mode', label: '切换三轨谱 / 结构总览', keys: ['V'], run: () => { setNav('score'); setMode(v => v === 'chart' ? 'structure' : 'chart'); } },
+    { id: 'view.mode', label: '切换三轨谱 / 结构总览', keys: ['V'], run: () => { go('score'); setMode(v => v === 'chart' ? 'structure' : 'chart'); } },
     { id: 'view.larger', label: '增大字号', keys: ['Plus'], run: () => setFontSize(v => Math.min(22, v + 1)) },
     { id: 'view.smaller', label: '减小字号', keys: ['-'], run: () => setFontSize(v => Math.max(10, v - 1)) },
     ...(['bass','chords'] as const).map(topTrack=>({id:`view.top.${topTrack}`,label:topTrack==='bass'?'顶部显示贝斯音名':'顶部显示原有和弦',run:()=>edit(current=>({...current,topTrack}))})),
@@ -317,25 +338,28 @@ function App() {
   useCommands(appCommands.map(c => ({ ...c, enabled: c.enabled ?? available, group: c.group ?? '工作台' })));
 
   const transferUi=<LibraryTransfer mode={transferMode} scope={transferScope} library={library} batch={batch} onClose={()=>setTransferMode(null)} beforeExport={beforeLibraryExport} onRefresh={refreshLibrary}/>;
-  if(!p&&emptyLibrary)return <div className="empty-library"><img className="brand-image" src="/basstrace-icon.png" alt=""/><h1>BassTrace</h1><button className="primary" onClick={()=>openTransfer('audio')}>导入音乐文件</button><button className="secondary" onClick={()=>openTransfer('restore')}>恢复曲库备份</button><AccountEntry /><LibraryView library={library} projects={displayedProjects} currentId="" onOpen={id=>void load(id).then(()=>setNav('score'))} onDelete={requestDelete} onTrash={()=>setModal('trash')} onTransfer={openTransfer}/>{modal==='trash'&&<ModalPanel title="回收站" close={()=>setModal(null)}><TrashPanel onRestore={restoredSong}/></ModalPanel>}{transferUi}{toast&&<p role="status">{toast}</p>}</div>;
+  if(!p&&emptyLibrary&&nav!=='home')return <div className="empty-library"><img className="brand-image" src="/basstrace-icon.png" alt=""/><h1>BassTrace</h1><button className="primary" onClick={()=>openTransfer('audio')}>导入音乐文件</button><button className="secondary" onClick={()=>openTransfer('restore')}>恢复曲库备份</button><AccountEntry /><LibraryView library={library} projects={displayedProjects} currentId="" onOpen={id=>void load(id).then(()=>go('score'))} onDelete={requestDelete} onTrash={()=>setModal('trash')} onTransfer={openTransfer}/>{modal==='trash'&&<ModalPanel title="回收站" close={()=>setModal(null)}><TrashPanel onRestore={restoredSong}/></ModalPanel>}{transferUi}{toast&&<p role="status">{toast}</p>}</div>;
+  if(!p&&emptyLibrary)return <div className="app apple-app nav-home"><ListeningRoom entries={roomCatalog(library.playlists,[])} currentId="" pending={!library.ready&&!library.error} shellRef={shellRef} onPrepare={prepareFacadeOpen} onCommit={commitFacadeOpen} onShell={onShell} onLibrary={()=>go('library')}/></div>;
   if(!p)return <div className="boot"><img className="brand-image" src="/basstrace-icon.png" alt=""/><h1>BassTrace</h1><p>{error?'暂时无法连接本地服务':'正在打开你的备曲工作台…'}</p>{error?<><small>{error}</small><button className="primary" onClick={()=>void load()}><RotateCcw size={16}/>重新连接</button><p className="muted">请使用项目中的 start.cmd 启动服务。</p></>:<LoaderCircle className="spin"/>}</div>;
   const chartSections=displaySections(p);const visibleChords=topEvents(p);const pos=timeToPosition(p,time); const section=chartSections.find(s=>pos.bar>=s.startBar&&pos.bar<=s.endBar); const totalBars=barCount(p); const currentChord=topEventAt(p,time);const scoreStyle=readScoreStyle(p);const topName=p.topTrack==='bass'?'贝斯音名':'和弦';
   const original=p.stems.find(s=>s.id==='original');
 
+  const shellHidden=roomMode==='facade'||roomMode==='pull';
   return <div className={`app apple-app nav-${nav}`}>
+    <div ref={shellRef} className={`workbench-shell${shellHidden?' is-facade-hidden':''}${roomMode==='expand'?' is-expanding':''}`} inert={roomMode!=='bench'} aria-hidden={shellHidden||undefined}>
     <style>{scorePageCss(p)}</style>
     <input ref={fileInput} type="file" accept=".mp3,.wav,.flac,.m4a" hidden onChange={e=>void upload(e.target.files?.[0],importSource.current)}/>
     <input ref={jsonInput} type="file" accept=".json" hidden onChange={e=>void importJson(e.target.files?.[0])}/>
     <aside className="sidebar no-print">
-      <a className="brand" href="#" onClick={e=>{e.preventDefault();setNav('home');}}><img className="brand-image" src="/basstrace-icon.png" alt=""/><span>BassTrace</span></a>
+      <a className="brand" href="#" onClick={e=>{e.preventDefault();go('home');}}><img className="brand-image" src="/basstrace-icon.png" alt=""/><span>BassTrace</span></a>
       <nav aria-label="主导航"><button className={nav==='home'?'active':''} onClick={()=>invoke('page.home')}><Upload size={18}/>首页</button><button className={nav==='score'||nav==='studio'?'active':''} onClick={()=>invoke('page.score')}><FileText size={18}/>曲谱编辑</button><button className={nav==='library'?'active':''} onClick={()=>invoke('page.library')}><Library size={18}/>曲库</button></nav>
-      <LibrarySidebar library={library} projects={displayedProjects} currentId={p.id} onOpen={id=>void switchProject(id)} onLibrary={()=>setNav('library')} onDelete={requestDelete} onTrash={()=>setModal('trash')}/>
+      <LibrarySidebar library={library} projects={displayedProjects} currentId={p.id} onOpen={id=>void switchProject(id)} onLibrary={()=>go('library')} onDelete={requestDelete} onTrash={()=>setModal('trash')}/>
       <div className="library-import-entry"><button className="new-project" aria-expanded={importMenu} onClick={()=>setImportMenu(!importMenu)}><Plus size={16}/>{batch.running?'正在导入曲库…':'导入曲库'}</button>{importMenu&&<div className="library-import-menu"><button onClick={()=>openTransfer('audio')}>导入音乐文件</button><button onClick={()=>openTransfer('restore')}>恢复曲库备份</button></div>}</div>
       <div className="sidebar-bottom"><button className="help-link" title="快捷键帮助 · F1" onClick={()=>invoke('commands.help')}><CircleHelp size={16}/>快捷键与帮助</button><p className="local-note"><LockKeyhole size={12}/>文件保存在你的电脑</p></div>
     </aside>
     <div className="workspace">
       <header className="topbar no-print"><strong className="window-title">{nav==='home'?'BassTrace':nav==='library'?'我的曲库':'曲谱'}</strong><div className="top-actions"><AccountEntry /><button className="history-button" title="撤销 Ctrl+Z" disabled={!historyState.undo} onClick={()=>invoke('history.undo')}>↶</button><button className="history-button" title="重做 Ctrl+Shift+Z" disabled={!historyState.redo} onClick={()=>invoke('history.redo')}>↷</button><span className={'save-state '+(dirty?'unsaved':'')}><span/>{dirty?'正在保存…':'工程已保存'}</span><button className="secondary" title="保存工程 · Ctrl+S" onClick={()=>invoke('project.save')} disabled={saving}><Save size={15}/>保存工程</button><button className="primary" title="导出曲谱 · Ctrl+Shift+E" onClick={()=>invoke('project.export')}><Download size={15}/>导出曲谱</button></div></header>
-      {nav==='home'?<HomePage p={p} preparedLyrics={stagedLyrics?.count} projects={displayedProjects} onAudio={(file,source)=>void upload(file,source)} onLyrics={()=>setModal('lyrics')} onAnalyze={()=>{setNav('score');setModal('analysis');}} onOpen={id=>void switchProject(id)} onScore={()=>setNav('score')}/>:nav==='library'?<LibraryView library={library} projects={displayedProjects} currentId={p.id} onOpen={id=>void switchProject(id)} onDelete={requestDelete} onTrash={()=>setModal('trash')} onTransfer={openTransfer}/>:<main className="score-workspace">
+      {nav==='library'?<LibraryView library={library} projects={displayedProjects} currentId={p.id} onOpen={id=>void switchProject(id)} onDelete={requestDelete} onTrash={()=>setModal('trash')} onTransfer={openTransfer}/>:<main className="score-workspace">
         <section className="song-heading"><div className="song-info"><span className="song-caption">{p.isDemo?'示例工程':`歌词与${topName}`}</span><h1>{p.title}<button title="编辑歌曲信息" aria-label="编辑歌曲信息" onClick={()=>invoke('song.info')}><Pencil size={15}/></button></h1><p><button className="song-artist-edit" title="编辑歌手" onClick={()=>invoke('song.info')}>{p.artist||'添加歌手'}</button><span>·</span>{formatTime(p.duration)}<span>·</span>{totalBars} 小节</p></div><div className="song-actions"><button className="secondary" onClick={()=>setModal('lyrics')}><FileText size={15}/>导入歌词</button><button className="secondary analyze-button" disabled={featureRunning(p)} onClick={()=>setModal('analysis')}>{p.analysis.state==='running'?<LoaderCircle size={15} className="spin"/>:<WandSparkles size={15}/>}<span>{p.analysis.state==='running'?`分析中 ${p.analysis.progress}%`:'分析贝斯音名'}</span></button></div></section>
         <FeaturePanel p={p} onRun={kind=>void runFeature(kind)} onEdit={edit}/><PerformanceNotes key={p.id} project={p} onBegin={beginNotes} onChange={changeNotes} onEnd={endNotes}/>
         <div className="metadata"><button aria-label="节拍与小节网格" title="节拍与小节网格 · G" onClick={()=>setModal('grid')}><Clock3 size={14}/><strong>{p.bpm}</strong><span>BPM</span></button><button onClick={()=>setModal('grid')}><strong>{p.meter}</strong><span>拍号</span></button><div><span>演奏调</span><strong>{keyLabel(p)}</strong><button title="降低半音 · Alt+↓" className="transpose" onClick={()=>safeTranspose(-1)}>−</button><button title="升高半音 · Alt+↑" className="transpose" onClick={()=>safeTranspose(1)}>+</button></div><span className="metadata-end">原调 {keyLabel(p,true)}</span></div>
@@ -373,6 +397,8 @@ function App() {
       {modal==='analysis'&&<AnalysisForm p={p} health={health} onStart={analyze}/>}
       {modal==='help'&&<div className="help-content"><p>导入歌曲与歌词，在三条独立轨道上整理和弦、手写加花和歌词。</p><ol><li><strong>分析贝斯</strong><p>完整歌曲自动分离贝斯、增强音量，按半小节提取主要音名。音名表示实际低音候选，可试听校正。旧工程的和弦可在谱面设置中切换查看。</p></li><li><strong>导入歌词</strong><p>TXT 按原分行紧排，LRC 保留时间。双击歌词编辑，句首空格右移 ¼ 拍，退格删除前方空白。拖动只移动当前句，碰到后句才向后推。正文双空格拆分，前方空白耗尽后双退格合并。</p></li><li><strong>快速校正</strong><p>点击中间轨的空白拍位，输入 1234 后回车。点击、Ctrl+点击或从加花轨空白处框选数字，Delete 批量删除，[ ] 批量调整下划线；删除保留其余数字的时间。单选时 ↑ ↓ 调整八度点，拖动数字移动整组。空格播放暂停，输入文字时保留编辑功能。S 切音、X 闷音、H 击弦、P 勾弦、T 延音、Shift+A 重音、Shift+↑/↓ 滑音。数字太多时在顶部音名范围内缩排或换行，实际演奏时间保留。和弦仍可点击修改、拖动拍点；播放器 0.5× 用于慢练。</p></li><li><strong>保存与导出</strong><p>编辑会自动保存，也可按 Ctrl+S。按 Ctrl+K 搜索全部操作，F1 查看快捷键。谱面设置可单独放大歌词并调整四类颜色。导出 PDF 或互动 HTML，开始排练。</p></li></ol><button className="primary wide" onClick={()=>setModal(null)}>开始备曲</button></div>}
     </ModalPanel>}</Presence>
+    </div>
+    {roomMode!=='bench'&&<ListeningRoom entries={roomCatalog(library.playlists,displayedProjects)} currentId={p.id} pending={false} shellRef={shellRef} onPrepare={prepareFacadeOpen} onCommit={commitFacadeOpen} onShell={onShell} onLibrary={()=>go('library')}/>}
   </div>;
 }
 

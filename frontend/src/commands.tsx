@@ -62,6 +62,7 @@ function CommandSurface({ registry }: { registry: Registry }) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (document.documentElement.dataset.room === 'facade') return;
       if (open) return;
       const target = event.target as HTMLElement;
       const input = !!target.closest('input:not([type="range"]),textarea,select,[contenteditable="true"]'), dialog = !!target.closest('[role="dialog"]');
