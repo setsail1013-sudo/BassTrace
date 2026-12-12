@@ -3,8 +3,8 @@ import { createPortal } from 'react-dom';
 import { useLayoutEffect, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import {
-  COVER_PLACEHOLDER, EMPTY_COPY, NAVY, collapsedTransform, failureReason, moveSelection, openTiming,
-  shouldReload, spineLabel, spineStyle, startOpen, stepOpen, type OpenMotion, type RoomEntry,
+  EMPTY_COPY, collapsedTransform, failureReason, moveSelection, openTiming,
+  shouldReload, spineLabel, startOpen, stepOpen, type OpenMotion, type RoomEntry,
 } from './room';
 
 export type ShellPhase = 'pull' | 'expand' | 'facade' | 'bench';
@@ -13,13 +13,9 @@ function prefersReduced() {
   return typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-function Decor() {
-  const style = { opacity: 0.28, width: 'min(16vw, 18%)', maxWidth: '18vw', pointerEvents: 'none' as const, zIndex: 0 };
-  return <>
-    <div className="room-decor room-chair" aria-hidden="true" style={style}><span className="back"/><span className="seat"/><span className="leg a"/><span className="leg b"/></div>
-    <div className="room-decor room-table" aria-hidden="true" style={style}><span className="platter"/><span className="plinth"/><span className="arm"/></div>
-  </>;
-}
+const ROOM = '/room';
+/** Extra slide, in the 241px disc's own width, during the 180ms pull. The cover stays put. */
+const VINYL_PULL = 64 / 241;
 
 export function ListeningRoom<T extends { id: string }>({ entries, currentId, pending, shellRef, onPrepare, onCommit, onShell, onLibrary }: {
   entries: RoomEntry[];
@@ -34,6 +30,7 @@ export function ListeningRoom<T extends { id: string }>({ entries, currentId, pe
   const [picked, setPicked] = useState(currentId);
   const [motion, setMotion] = useState<OpenMotion>({ phase: 'home', overlay: false, pull: false, scale: false, message: '' });
   const [opening, setOpening] = useState(false);
+  const [view, setView] = useState<'shelf' | 'wall'>('shelf');
   const selected = entries.some(entry => entry.projectId === picked) ? picked : (entries.find(entry => entry.projectId === currentId)?.projectId ?? entries[0]?.projectId ?? '');
   const selectedIndex = Math.max(0, entries.findIndex(entry => entry.projectId === selected));
   const selectedEntry = entries[selectedIndex];
@@ -45,7 +42,9 @@ export function ListeningRoom<T extends { id: string }>({ entries, currentId, pe
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
   const spineRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const coverRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const frameRef = useRef<HTMLDivElement>(null);
+  const coverRef = useRef<HTMLButtonElement>(null);
+  const vinylRef = useRef<HTMLImageElement>(null);
   const anims = useRef<Animation[]>([]);
   const openRef = useRef<(id: string, source: HTMLElement | null) => void>(() => {});
 
@@ -80,39 +79,46 @@ export function ListeningRoom<T extends { id: string }>({ entries, currentId, pe
   }
   function removeFly() {
     document.getElementById('basstrace-room-fly')?.remove();
+    frameRef.current?.classList.remove('is-flying');
   }
   function track(animation: Animation) {
     anims.current.push(animation);
     return animation;
   }
 
-  function buildFly(entry: RoomEntry, rect: DOMRect, color: string) {
+  function buildFly(coverBox: DOMRect, vinylBox: DOMRect) {
     const fly = flyNode();
-    if (!fly) return null;
+    const left = Math.min(coverBox.left, vinylBox.left);
+    const top = Math.min(coverBox.top, vinylBox.top);
+    const right = Math.max(coverBox.right, vinylBox.right);
+    const bottom = Math.max(coverBox.bottom, vinylBox.bottom);
     fly.replaceChildren();
     fly.hidden = false;
     fly.setAttribute('aria-hidden', 'true');
-    fly.style.left = `${rect.left}px`;
-    fly.style.top = `${rect.top}px`;
-    fly.style.width = `${rect.width}px`;
-    fly.style.height = `${rect.height}px`;
+    fly.style.left = `${left}px`;
+    fly.style.top = `${top}px`;
+    fly.style.width = `${right - left}px`;
+    fly.style.height = `${bottom - top}px`;
     fly.style.opacity = '1';
     fly.style.transform = 'none';
-    const vinyl = document.createElement('div');
-    vinyl.className = 'vinyl';
-    const label = document.createElement('div');
-    label.className = 'label';
-    label.textContent = entry.title;
-    vinyl.appendChild(label);
-    const sleeve = document.createElement('div');
-    sleeve.className = 'sleeve';
-    sleeve.style.background = COVER_PLACEHOLDER;
-    sleeve.style.setProperty('--spine', color);
-    const title = document.createElement('div');
-    title.className = 'cover-title';
-    title.textContent = entry.title;
-    sleeve.appendChild(title);
+    const vinyl = document.createElement('img');
+    vinyl.className = 'fly-vinyl';
+    vinyl.alt = '';
+    vinyl.src = `${ROOM}/vinyl-full.png`;
+    vinyl.style.left = `${vinylBox.left - left}px`;
+    vinyl.style.top = `${vinylBox.top - top}px`;
+    vinyl.style.width = `${vinylBox.width}px`;
+    vinyl.style.height = `${vinylBox.height}px`;
+    const sleeve = document.createElement('img');
+    sleeve.className = 'fly-sleeve';
+    sleeve.alt = '';
+    sleeve.src = `${ROOM}/cover-night-practice.png`;
+    sleeve.style.left = `${coverBox.left - left}px`;
+    sleeve.style.top = `${coverBox.top - top}px`;
+    sleeve.style.width = `${coverBox.width}px`;
+    sleeve.style.height = `${coverBox.height}px`;
     fly.append(vinyl, sleeve);
+    frameRef.current?.classList.add('is-flying');
     return { vinyl, sleeve };
   }
 
@@ -125,8 +131,14 @@ export function ListeningRoom<T extends { id: string }>({ entries, currentId, pe
     const timing = openTiming(reduce);
     let current = startOpen(reduce);
     const entry = entriesRef.current.find(item => item.projectId === id);
-    const rect = source?.getBoundingClientRect();
-    const color = spineStyle(Math.max(0, entriesRef.current.findIndex(item => item.projectId === id))).background;
+    const coverBox = coverRef.current?.getBoundingClientRect();
+    const vinylBox = vinylRef.current?.getBoundingClientRect();
+    const rect = coverBox && vinylBox ? {
+      left: Math.min(coverBox.left, vinylBox.left),
+      top: Math.min(coverBox.top, vinylBox.top),
+      width: Math.max(coverBox.right, vinylBox.right) - Math.min(coverBox.left, vinylBox.left),
+      height: Math.max(coverBox.bottom, vinylBox.bottom) - Math.min(coverBox.top, vinylBox.top),
+    } : source?.getBoundingClientRect();
     const armedAt = performance.now();
 
     const home = () => {
@@ -169,13 +181,13 @@ export function ListeningRoom<T extends { id: string }>({ entries, currentId, pe
       onShell('pull');
     });
 
-    const parts = !reduce && rect && entry ? buildFly(entry, rect, color) : null;
+    const parts = !reduce && coverBox && vinylBox && entry ? buildFly(coverBox, vinylBox) : null;
     try {
       const pullDone = parts && timing.pullVinyl
-        ? Promise.all([
-          track(parts.vinyl.animate([{ transform: 'translateX(8%)' }, { transform: 'translateX(64%)' }], { duration: timing.pull, easing: timing.easing, fill: 'forwards' })).finished,
-          track(parts.sleeve.animate([{ transform: 'rotateY(0deg)' }, { transform: 'rotateY(-9deg)' }], { duration: timing.pull, easing: timing.easing, fill: 'forwards' })).finished,
-        ]).then(() => true, () => false)
+        ? track(parts.vinyl.animate(
+          [{ transform: 'translateX(0)' }, { transform: `translateX(${vinylBox ? vinylBox.width * VINYL_PULL : 0}px)` }],
+          { duration: timing.pull, easing: timing.easing, fill: 'forwards' },
+        )).finished.then(() => true, () => false)
         : Promise.resolve(true);
       const loaded = await onPrepare(id, () => !alive());
       if (!alive()) return;
@@ -256,7 +268,7 @@ export function ListeningRoom<T extends { id: string }>({ entries, currentId, pe
         event.preventDefault();
         event.stopPropagation();
         const entry = list[index];
-        if (entry) openRef.current(entry.projectId, spineRefs.current[index] ?? coverRefs.current[index]);
+        if (entry) openRef.current(entry.projectId, coverRef.current);
       }
     };
     window.addEventListener('keydown', onKey);
@@ -270,48 +282,42 @@ export function ListeningRoom<T extends { id: string }>({ entries, currentId, pe
     : null;
 
   return <div className={motion.phase === 'expand' ? 'listening-room is-dim' : 'listening-room'} data-room="facade" data-empty={empty ? 'true' : 'false'} data-pending={pending ? 'true' : 'false'}>
-    <Decor/>
-    {empty ? <p className="room-empty"><button type="button" onClick={onLibrary}>{EMPTY_COPY}</button></p> : <div className="room-stage">
-      <div className="room-wall" role="listbox" aria-label="墙面封面" aria-orientation="horizontal">
-        {entries.map((entry, index) => {
-          const ink = spineStyle(index);
-          const on = entry.projectId === selected;
-          return <button
-            key={entry.projectId}
-            type="button"
-            role="option"
-            className="room-cover"
-            ref={node => { coverRefs.current[index] = node; }}
-            aria-selected={on}
-            title={entry.title}
-            style={{ background: COVER_PLACEHOLDER, ['--spine' as string]: ink.background }}
-            onClick={event => { setPicked(entry.projectId); void openEntry(entry.projectId, event.currentTarget); }}
-          ><span className="cover-title" style={{ color: NAVY }}>{entry.title}</span></button>;
-        })}
-      </div>
-      <p className="room-caption">{selectedEntry?.title ?? ''}</p>
-    </div>}
-    {!empty && <section className="room-rack" aria-label="碟脊架">
-      <div className="room-spines" role="listbox" aria-label="歌单碟脊" aria-orientation="horizontal">
-        {entries.map((entry, index) => {
-          const ink = spineStyle(index);
-          const on = entry.projectId === selected;
-          return <button
-            key={entry.projectId}
-            type="button"
-            role="option"
-            className="room-spine"
-            ref={node => { spineRefs.current[index] = node; }}
-            aria-selected={on}
-            title={entry.title}
-            tabIndex={on ? 0 : -1}
-            style={{ background: ink.background, color: ink.color, minWidth: 28, ['--spine' as string]: ink.background, ['--spine-fg' as string]: ink.color }}
-            onClick={event => { setPicked(entry.projectId); void openEntry(entry.projectId, event.currentTarget); }}
-          ><span className="spine-title" style={{ writingMode: 'vertical-rl' }}>{spineLabel(entry.title)}</span></button>;
-        })}
-      </div>
-      <div className="room-shelf" aria-hidden="true"/>
-    </section>}
+    <div className="room-frame" ref={frameRef} data-view={view}>
+      <img className="room-bg" src={`${ROOM}/room-background.png`} alt="" />
+      <img className="room-shadow" src={`${ROOM}/album-shadow.png`} alt="" />
+      {!empty && <>
+        <img className="room-vinyl" ref={vinylRef} src={`${ROOM}/vinyl-full.png`} alt="" />
+        <button
+          type="button"
+          className="room-cover"
+          ref={coverRef}
+          aria-label={selectedEntry ? `打开 ${selectedEntry.title}` : '打开'}
+          onClick={() => { if (selectedEntry) void openEntry(selectedEntry.projectId, coverRef.current); }}
+        ><img src={`${ROOM}/cover-night-practice.png`} alt="" /></button>
+        <button type="button" className="room-hit room-hit-wall" aria-pressed={view === 'wall'} aria-label="Wall" onClick={() => setView('wall')}/>
+        <button type="button" className="room-hit room-hit-shelf" aria-pressed={view === 'shelf'} aria-label="Shelf" onClick={() => setView('shelf')}/>
+        <button type="button" className="room-hit room-hit-library" aria-label="曲库" onClick={onLibrary}/>
+        <button type="button" className="room-hit room-hit-lists" aria-label="歌单" onClick={() => { setView('shelf'); spineRefs.current[selectedIndex]?.focus(); }}/>
+        <div className="room-spines" role="listbox" aria-label="歌单碟脊" aria-orientation="horizontal">
+          {entries.map((entry, index) => {
+            const on = entry.projectId === selected;
+            return <button
+              key={entry.projectId}
+              type="button"
+              role="option"
+              className="room-spine"
+              ref={node => { spineRefs.current[index] = node; }}
+              aria-selected={on}
+              aria-label={entry.title}
+              title={entry.title}
+              tabIndex={on ? 0 : -1}
+              onClick={() => { setPicked(entry.projectId); void openEntry(entry.projectId, coverRef.current); }}
+            ><span className="spine-title">{spineLabel(entry.title)}</span></button>;
+          })}
+        </div>
+      </>}
+      {empty && <p className="room-empty"><button type="button" onClick={onLibrary}>{EMPTY_COPY}</button></p>}
+    </div>
     {motion.message && <p className="room-toast" role="alert"><strong>打开失败：</strong>{motion.message.replace(/^打开失败：/, '')}</p>}
     {portal}
   </div>;
