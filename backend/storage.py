@@ -64,10 +64,17 @@ def ensure_index() -> None:
                 connection.execute("DELETE FROM projects WHERE id=?", (project_id,))
 
 
+def chord_time(project: Project, chord) -> float:
+    downbeat = beat_to_time(project, chord.bar, chord.beat)
+    if chord.bar == 1 and chord.beat == 1 and chord.pickupTime is not None and chord.pickupTime < downbeat:
+        return chord.pickupTime
+    return downbeat
+
+
 def derive_chord_intervals(project: Project) -> None:
-    ordered = sorted(project.chords, key=lambda chord: (chord.bar, chord.beat))
+    ordered = sorted(project.chords, key=lambda chord: chord_time(project, chord))
     for chord in ordered:
-        chord.start = max(0.0, min(project.duration, beat_to_time(project, chord.bar, chord.beat)))
+        chord.start = max(0.0, min(project.duration, chord_time(project, chord)))
     for index, chord in enumerate(ordered):
         end = ordered[index + 1].start if index + 1 < len(ordered) else project.duration
         chord.end = max(chord.start, min(project.duration, end))
@@ -153,7 +160,7 @@ def edit_flags(project_id: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
 
 
-def save_user_edit(old: Project, new: Project) -> Project:
+def save_user_edit(old: Project, new: Project, *, importing_lyrics: bool = False) -> Project:
     """Detect edited events, including clients that omit manual/locked flags."""
     with LOCK:
         for field in ("bassEvents", "topTrack", "scoreStyle", "performanceNotes", "lyricAnchors"):
@@ -165,6 +172,12 @@ def save_user_edit(old: Project, new: Project) -> Project:
             preserve_omitted_fields(old.performanceNotes, new.performanceNotes)
         if "scoreStyle" in new.model_fields_set:
             preserve_omitted_fields(old.scoreStyle, new.scoreStyle)
+        previous_chords = {c.id: c for c in old.chords}
+        for chord in new.chords:
+            old_chord = previous_chords.get(chord.id)
+            if (old_chord and "pickupTime" not in chord.model_fields_set
+                    and (chord.bar, chord.beat) == (old_chord.bar, old_chord.beat)):
+                chord.pickupTime = old_chord.pickupTime
         previous_anchors = {a.id: a for a in old.lyricAnchors}
         for anchor in new.lyricAnchors:
             if anchor.id in previous_anchors:
@@ -184,6 +197,34 @@ def save_user_edit(old: Project, new: Project) -> Project:
                         note.notation = previous.notation.model_copy(deep=True) if previous.notation else None
                     elif note.notation is not None and previous.notation is not None:
                         preserve_omitted_fields(previous.notation, note.notation)
+        if "chartReviewLyrics" not in new.model_fields_set:
+            new.chartReviewLyrics = old.chartReviewLyrics
+        if "finalSheet" not in new.model_fields_set:
+            new.finalSheet = old.finalSheet
+        elif old.finalSheet and new.finalSheet:
+            for field in ("gridVersion", "analysisChords"):
+                if field not in new.finalSheet.model_fields_set:
+                    setattr(new.finalSheet, field, getattr(old.finalSheet, field))
+            past_marks = {mark.key: mark for mark in old.finalSheet.marks}
+            for mark in new.finalSheet.marks:
+                previous = past_marks.get(mark.key)
+                if previous and "estimated" not in mark.model_fields_set:
+                    mark.estimated = previous.estimated
+                if previous and "eventId" not in mark.model_fields_set:
+                    mark.eventId = previous.eventId
+                if previous and "manualCue" not in mark.model_fields_set:
+                    mark.manualCue = previous.manualCue
+        old_lyrics = {line.id: line for line in old.lyrics}
+        for line in new.lyrics:
+            previous = old_lyrics.get(line.id)
+            if previous:
+                if "chartSection" not in line.model_fields_set:
+                    line.chartSection = previous.chartSection
+                if not importing_lyrics and "timePending" not in line.model_fields_set and (
+                        line.start, line.end) != (previous.start, previous.end):
+                    line.timePending = False
+                elif "timePending" not in line.model_fields_set:
+                    line.timePending = previous.timePending
         if "guitarChords" not in new.model_fields_set:
             # A client that does not know the guitar chart must not wipe it.
             new.guitarChords = [chord.model_copy(deep=True) for chord in old.guitarChords]
@@ -223,6 +264,7 @@ def save_user_edit(old: Project, new: Project) -> Project:
                             if a.lyricId in lyric_by_id and a.eventId in valid_events[a.track]
                             and lyric_by_id[a.lyricId].text.encode('utf-16-le')[a.startOffset * 2:a.endOffset * 2]
                             == a.text.encode('utf-16-le')]
+        grid_changed = any(getattr(old, field) != getattr(new, field) for field in GRID_FIELDS)
         for field in GRID_FIELDS + ("key", "originalKey", "sections", "markers", "topTrack"):
             if getattr(old, field) != getattr(new, field):
                 flags[field] = True
@@ -255,7 +297,17 @@ def save_user_edit(old: Project, new: Project) -> Project:
                     excluded.update({"start", "end"})
                 content = event.model_dump(exclude=excluded)
                 previous_content = previous.model_dump(exclude=excluded) if previous else None
-                if previous_content != content or event.source == "manual":
+                if (name == "chords" and grid_changed and previous is not None
+                        and previous.label == event.label and previous.locked == event.locked
+                        and abs(chord_time(old, previous) - chord_time(new, event)) < 0.001):
+                    event.source = previous.source
+                    continue
+                if name == "lyrics" and importing_lyrics:
+                    continue  # TXT times are placeholders; LRC times are locked by the importer.
+                if (name == "lyrics" and previous is not None and previous.timePending and event.timePending
+                        and not event.locked and not previous.locked and previous.text == event.text):
+                    continue  # A collision push only moves this line's provisional display position.
+                if previous_content != content or (event.source == "manual" and name != "lyrics"):
                     event.source = "manual"
                     event.locked = True
         new.id = old.id
@@ -320,16 +372,25 @@ def merge_candidates(current: Project, result: dict) -> Project:
         if name == "chords" and manual_grid and not result.get('_harmonyOnCurrentGrid'):
             continue
         linked_ids = {a.eventId for a in current.lyricAnchors if a.track == name and not a.disabled}
+        if name == "chords" and current.finalSheet:
+            # A manually chosen cue or printed position is a decision even
+            # when its underlying chord still has the original analysis label.
+            linked_ids.update(m.eventId for m in current.finalSheet.marks
+                              if m.eventId and (m.edited or m.manualCue is not None))
         protected = [event for event in getattr(current, name) if event.locked or event.source == "manual" or event.id in linked_ids]
         protected_ids = {event.id for event in protected}
+        if name == "chords":
+            protected_times = [chord_time(current, event) for event in protected]
         deleted = set(flags.get("deleted_" + name, []))
         candidates = []
         for event in result[name]:
             if event.id in protected_ids or event.id in deleted:
                 continue
             if name == "chords":
-                collision = any(p.bar == event.bar and abs(p.beat - event.beat) < .01 for p in protected)
-                event_time = beat_to_time(current, event.bar, event.beat)
+                # Several distinct pickups share the grid's first cell. The
+                # address (1, 1) alone must not suppress the real downbeat.
+                event_time = chord_time(current, event)
+                collision = any(abs(existing - event_time) < .001 for existing in protected_times)
                 collision = collision or any(start - 1e-6 <= event_time < end - 1e-6
                                              for start, end in flags.get('deleted_chord_intervals', []))
             else:
@@ -347,7 +408,7 @@ def merge_candidates(current: Project, result: dict) -> Project:
             # sorting leaves legacy/unordered additions after the ordered text.
             events.sort(key=lambda event: (event.order is None, event.order if event.order is not None else 0))
         else:
-            events.sort(key=(lambda event: (event.bar, event.beat)) if name == "chords" else (lambda event: event.start))
+            events.sort(key=(lambda event: chord_time(current, event)) if name == "chords" else (lambda event: event.start))
         setattr(current, name, events)
     return current
 

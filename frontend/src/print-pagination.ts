@@ -62,9 +62,11 @@ export function paginateScore() {
   function lineFragments(row:HTMLElement) {
     for(const lyric of row.querySelectorAll<HTMLElement>('.event.lyric')) {
       if(lyric.getBoundingClientRect().height<capacity-60)continue;
-      const walker=document.createTreeWalker(lyric,NodeFilter.SHOW_TEXT), lines=new Map<number,{parts:Array<{text:string;mark:HTMLElement|null}>;left:number;top:number}>();
+      const walker=document.createTreeWalker(lyric,NodeFilter.SHOW_TEXT), lines=new Map<number,{parts:Array<{text:string;mark:HTMLElement|null;ruby?:HTMLElement}>;left:number;top:number}>();
       const base=lyric.getBoundingClientRect();let textNode:Node|null;
       while((textNode=walker.nextNode())) {
+        if(textNode.parentElement?.closest('rt'))continue;
+        const ruby=textNode.parentElement?.closest<HTMLElement>('ruby');
         const text=textNode.textContent??'';let offset=0;
         for(const char of text) {
           const range=document.createRange();range.setStart(textNode,offset);offset+=char.length;range.setEnd(textNode,offset);
@@ -72,17 +74,31 @@ export function paginateScore() {
           const y=Math.round(rect.top*10)/10;
           const line=lines.get(y)??{parts:[],left:rect.left-base.left,top:rect.top-base.top};
           const mark=textNode.parentElement?.closest<HTMLElement>('.lyric-change-mark')??null;
-          const last=line.parts.at(-1);if(last&&last.mark===mark)last.text+=char;else line.parts.push({text:char,mark});lines.set(y,line);
+          const last=line.parts.at(-1);
+          if(ruby)line.parts.push({text:char,mark,ruby});
+          else if(last&&!last.ruby&&last.mark===mark)last.text+=char;
+          else line.parts.push({text:char,mark});
+          lines.set(y,line);
         }
       }
       const font=getComputedStyle(lyric),lineHeight=parseFloat(font.lineHeight)||parseFloat(font.fontSize)*1.8;
       for(const line of lines.values()) {
         const fragment=lyric.cloneNode(false) as HTMLElement;
-        for(const part of line.parts){if(part.mark){const mark=part.mark.cloneNode(false) as HTMLElement;mark.textContent=part.text;fragment.append(mark);}else fragment.append(document.createTextNode(part.text));}
+        for(const part of line.parts){
+          if(part.ruby)fragment.append(part.ruby.cloneNode(true));
+          else if(part.mark){const mark=part.mark.cloneNode(false) as HTMLElement;mark.textContent=part.text;fragment.append(mark);}
+          else fragment.append(document.createTextNode(part.text));
+        }
         fragment.dataset.fragment='true';fragment.style.left=(parseFloat(lyric.style.left)+line.left)+'px';
         fragment.style.top=(parseFloat(lyric.style.top)+line.top)+'px';fragment.style.whiteSpace='pre';
         fragment.style.height=lineHeight+'px';fragment.style.lineHeight=lineHeight+'px';fragment.style.padding='0';
         lyric.parentElement!.append(fragment);
+        if(line.parts.some(part=>part.ruby)){
+          fragment.style.height='auto';
+          const first=document.createTreeWalker(fragment,NodeFilter.SHOW_TEXT).nextNode();
+          if(first){const range=document.createRange();range.selectNodeContents(first);const offset=range.getBoundingClientRect().top-fragment.getBoundingClientRect().top;
+            fragment.style.top=(parseFloat(fragment.style.top)-offset)+'px';}
+        }
       }
       lyric.remove();
     }

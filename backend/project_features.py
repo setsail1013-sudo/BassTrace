@@ -139,16 +139,28 @@ def run_feature(project_id: str, kind: str):
                     other = None
             except ValueError:
                 other = None
-            result = audio.analyze_harmony(current, original, other)
-            with storage.LOCK:
-                latest = storage.load(project_id)
-                if any(getattr(latest, f) != getattr(current, f) for f in storage.GRID_FIELDS + ('meter',)):
-                    raise ValueError('分析期间节拍网格已修改，请按新网格重新识别')
-                latest = storage.merge_candidates(latest, {'chords': result, '_harmonyOnCurrentGrid': True})
-                latest.harmonyAnalysis = Analysis(state='complete', progress=100, stage='和弦候选已完成，可切换查看',
-                                                  warnings=['使用原曲及可用伴奏估计和弦；转位和复杂和弦请试听校正。'])
-                latest.revision += 1
-                storage.save(latest)
+            # Editing the first beat while a song is loading is common. Retry
+            # once on that grid without ever publishing stale beat addresses.
+            for attempt in range(2):
+                result = audio.analyze_harmony(current, original, other)
+                with storage.LOCK:
+                    latest = storage.load(project_id)
+                    if any(getattr(latest, f) != getattr(current, f) for f in storage.GRID_FIELDS):
+                        if attempt:
+                            raise ValueError('分析期间节拍网格多次修改，请按新网格重新识别')
+                        current = latest
+                        progress(project_id, field, '节拍已修改，正在按新网格识别和弦', 60)
+                        continue
+                    adopted_sheet = latest.finalSheet and latest.finalSheet.gridVersion == 1
+                    if adopted_sheet:
+                        latest.finalSheet.analysisChords = [event.model_copy(deep=True) for event in result]
+                    if not adopted_sheet or latest.finalSheet.source != 'pdf':
+                        latest = storage.merge_candidates(latest, {'chords': result, '_harmonyOnCurrentGrid': True})
+                    latest.harmonyAnalysis = Analysis(state='complete', progress=100, stage='和弦候选已完成，可切换查看',
+                                                      warnings=['使用原曲及可用伴奏估计和弦；转位和复杂和弦请试听校正。'])
+                    latest.revision += 1
+                    storage.save(latest)
+                    break
         else:
             paths = {}
             try:

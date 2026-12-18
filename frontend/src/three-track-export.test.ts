@@ -20,6 +20,24 @@ const attributes = (html: string, id: string): string => {
 };
 const numberAttribute = (html: string, id: string, name: string): number => Number(new RegExp(`${name}="([^"]*)"`).exec(attributes(html, id))?.[1]);
 
+test('the performance PDF preserves multiple changes over a held lyric and identifies instrumental measures', () => {
+  const p=base();
+  p.scoreStyle={...DEFAULT_SCORE_STYLE,printOrientation:'portrait',topPrintSize:27,lyricPrintSize:23};
+  p.lyrics=[{id:'line',text:'舒',start:2,end:4,locked:true,source:'manual'}];
+  p.chords=['G','A','Bm','D'].map((label,i)=>({
+    id:'ch'+i,label,bar:[1,2,2,3][i],beat:[1,1,3,1][i],locked:true,source:'manual',confidence:1,
+  }));
+  const html=exportThreeTrackHtml(p,'final');
+  const paper=html.slice(html.indexOf('<main>'),html.indexOf('</main>'));
+  assert.match(html,/@page\{size:A4 portrait;margin:12mm\}/);
+  assert.match(html,/font-size:23pt;--final-chord-size:27pt/);
+  assert.match(paper,/<small>1 小节<\/small>/);
+  assert.match(paper,/<small>3 小节<\/small>/);
+  assert.match(paper,/class="final-names"><span class="final-name" data-cue="2">A<\/span><span class="final-name" data-cue="3">Bm<\/span><\/span><span class="final-word">舒</);
+  assert.equal((paper.match(/class="final-name"/g)??[]).length,4);
+  assert.doesNotMatch(paper,/核对字位|待校时/);
+});
+
 test('performance notes escape text, preserve blank lines, and can be excluded without hiding metadata',()=>{
   const p=base();p.key='D';p.keyAnalysis={state:'complete',stage:'人工确认',progress:100,warnings:[],candidates:[],detectedKey:null,confirmed:true};p.performanceNotes={effectsPreset:'03 <b>Warm</b>',technique:'轻指弹\n\n副歌加强',reminders:'尾奏看鼓手 & 停两拍',includeInExport:true};
   let html=exportThreeTrackHtml(p);

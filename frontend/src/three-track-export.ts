@@ -1,4 +1,6 @@
 import { lyricFragments } from './lyric-marks';
+import { exportFinalSheet } from './final-sheet-export';
+import { materializeSheet } from './final-sheet';
 import { performanceHeader } from './performance-notes';
 import { barCount, beatsPerBar, displaySections, formatTime, positionToTime, type Project } from './music';
 import { rowTimePercent, scoreRows } from './tracks';
@@ -16,7 +18,9 @@ interface ExportEvent { id: string; start: number; end: number; fraction: number
 interface ExportRow { startBar: number; endBar: number; sectionId: string; events: ExportEvent[] }
 
 /** A portable, read-only chart. Audio stays local and only user-written fills are included. */
-export function exportThreeTrackHtml(p: Project, mode: 'chart' | 'structure' = 'chart', degree = false): string {
+export function exportThreeTrackHtml(p: Project, mode: 'chart' | 'structure' | 'final' = 'chart', degree = false): string {
+  if (mode === 'final') return exportFinalSheet(p);
+  p = materializeSheet(p);
   const beats = beatsPerBar(p), count = barCount(p), sections = displaySections(p);
   const style = readScoreStyle(p), topLabel = p.topTrack === 'bass' ? '贝斯音名' : '和弦';
   const styleAttribute = Object.entries(scoreStyleVariables(p)).map(([key, value]) => `${key}:${value}`).join(';');
@@ -43,7 +47,11 @@ export function exportThreeTrackHtml(p: Project, mode: 'chart' | 'structure' = '
   p.lyrics.forEach(lyric => {
     const start = finite(lyric.start), end = Math.max(start, finite(lyric.end, start));
     const { row, fraction } = place(start);
-    row.events.push({ id: lyric.id, start, end, fraction, kind: 'lyric', markup: `<span class="lyric-text">${lyricFragments(p,lyric).map(part=>part.mark?`<span class="lyric-change-mark" data-time="${part.mark.time}">${escapeHtml(part.text)}</span>`:escapeHtml(part.text)).join('')}</span>` });
+    const content = lyricFragments(p, lyric).map(part => {
+      const text = escapeHtml(part.text);
+      return part.mark ? `<span class="lyric-change-mark" data-time="${part.mark.time}">${text}</span>` : text;
+    }).join('');
+    row.events.push({ id: lyric.id, start, end, fraction, kind: 'lyric', markup: `<span class="lyric-text">${content}</span>` });
   });
   const eventHtml = (event: ExportEvent): string => `<button type="button" class="event ${event.kind}" data-id="${escapeHtml(event.id)}"${event.group !== undefined ? ` data-group="${escapeHtml(event.group)}"` : ''} data-time="${event.start}" data-start="${event.start}" data-end="${event.end}" data-anchor="${event.fraction}" title="${escapeHtml(formatTime(event.start))}" style="left:${event.fraction * 100}%">${event.markup}</button>`;
   let body: string;
@@ -150,6 +158,7 @@ const compactStyles = `
 
 .page .event.chord,.page .chord .degree{color:var(--score-top,#1D4ED8)}
 .page .event.lyric{font-size:var(--lyric-font,20px);color:var(--score-lyrics,#1D1D1F)}.lyric-change-mark{color:var(--score-top,#1D4ED8);font-weight:700}.score-print-mono .lyric-change-mark{color:#000;text-decoration:underline;text-underline-offset:3px}
+.reference-chord{ruby-align:start;ruby-overhang:none}.reference-chord rt{text-align:start;white-space:nowrap;color:var(--score-top,#1D4ED8);font-size:.76em;font-weight:600;line-height:1.15}.score-print-mono .reference-chord rt{color:#000}
 .page .event.fill{color:var(--score-fill,#167047);padding:0;min-width:0}
 .fill::before{display:none}.fill .fill-symbol{min-width:0;width:100%;grid-template-rows:var(--fill-symbol-rows,0px 0px 0px 1.2em 7px 0px)}
 .fill .rhythm{width:100%;height:6px;align-self:start}.fill .digit{font-size:inherit}

@@ -5,7 +5,7 @@ let browser;
 const watchdog=setTimeout(async()=>{process.stderr.write('PDF 排版超时，请减少每行小节数后重试。');await Promise.race([browser?.close(),new Promise(resolve=>setTimeout(resolve,3000))]);process.exit(1);},45000);
 try {
   const chunks=[];for await(const chunk of process.stdin)chunks.push(chunk);
-  const {project,mode='chart',degree=false}=JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  const {project,mode='final',degree=false}=JSON.parse(Buffer.concat(chunks).toString('utf8'));
   browser=await chromium.launch({channel:'msedge',headless:true,timeout:15000});
   const page=await browser.newPage();
   await page.route('**/*',route=>route.abort());

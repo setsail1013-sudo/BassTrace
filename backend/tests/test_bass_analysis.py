@@ -287,21 +287,23 @@ class BassAnalysisTests(unittest.TestCase):
         self.assertEqual(analyzed.key, project.key)
         self.assertEqual(analyzed.notes, project.notes)
 
-    def test_full_song_keeps_legacy_chords_and_has_independent_bass_events(self):
+    def test_full_song_generates_harmony_and_has_independent_bass_events(self):
         project, directory = self.fixture()
         project.chords = [Chord(id="analysis-bass-root-1", bar=1, beat=1, label="E?", source="analysis", confidence=.5)]
         storage.save(project)
         harmony = [Chord(id="analysis-chord-1", bar=1, beat=1.5, label="Cmaj7", source="analysis", confidence=.8),
                    Chord(id="analysis-chord-2", bar=1, beat=3.5, label="G7", source="analysis", confidence=.8)]
-        with (patch.object(adapters.DEFAULT.analyzer, "analyze", return_value={"chords": harmony, "warnings": []}) as original,
+        with (patch.object(audio, "analyze_harmony", return_value=harmony) as recognize,
               patch.object(adapters.DEFAULT.bass_analyzer, "analyze", return_value=self.root_result()) as bass,
               patch.object(adapters.DEFAULT.transcriber, "transcribe") as transcribe):
             run_analysis(project.id, AnalyzeRequest())
-        original.assert_not_called()
+        recognize.assert_called_once()
         bass.assert_called_once()
         transcribe.assert_not_called()
         analyzed = storage.load(project.id)
-        self.assertEqual(analyzed.chords, project.chords)
+        self.assertEqual([c.label for c in analyzed.chords], ["Cmaj7", "G7"])
+        self.assertEqual(analyzed.harmonyAnalysis.state, "complete")
+        self.assertEqual(analyzed.topTrack, "chords")
         self.assertEqual(analyzed.bassEvents, self.root_result()["bassEvents"])
         self.assertEqual(analyzed.notes, project.notes)
         self.assertEqual(analyzed.lyrics, project.lyrics)

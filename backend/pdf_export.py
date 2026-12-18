@@ -27,7 +27,7 @@ def capabilities() -> dict:
 
 class PdfExportRequest(Model):
     project: Project
-    mode: Literal["chart", "structure"] = "chart"
+    mode: Literal["chart", "structure", "final"] = "final"
     degree: bool = False
 
 

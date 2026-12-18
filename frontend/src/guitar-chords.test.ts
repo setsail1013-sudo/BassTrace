@@ -1,3 +1,4 @@
+import { adoptSource, atWord, changeFinalMark, gridLyricParts, materializeSheet, preserveChordWordsOnMove, resolvedSheet, sheetCandidates } from './final-sheet.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
@@ -11,7 +12,6 @@ import {
   GUITAR_CHORD_IMPORT_NOTE,
   GuitarChordRequestError,
   guitarChordFailureDetail,
-  guitarChordMarkStyle,
   guitarChordStatusLabel,
   guitarChordsOnLyric,
   importGuitarChordPdf,
@@ -38,7 +38,115 @@ const chord = (partial: Partial<GuitarChord> & Pick<GuitarChord, 'id' | 'symbol'
   source: partial.status === 'manual' ? 'manual' : 'pdf',
   ...partial,
 });
+test('the final reader prints only the chosen source and keeps edits on the chosen lyric occurrence', () => {
+  const p=project();
+  const first=p.lyrics[0], repeat={...first,id:'repeat',start:8,end:11,order:1};
+  p.lyrics.push(repeat);
+  p.guitarChords=[first,repeat].map(l=>chord({id:'pdf-'+l.id,symbol:'Bm',lyricId:l.id,charOffset:2,start:l.start+1,status:'candidate'}));
+  const base=adoptSource(p,'pdf');
+  const candidates=resolvedSheet(base).marks;
+  assert.equal(candidates.length,2);
+  const selected=candidates.find(m=>m.lyricId==='repeat')!;
+  const edited=changeFinalMark(base,selected,{...selected,symbol:'D'});
+  const reload:Project=JSON.parse(JSON.stringify(edited));
+  assert.deepEqual(resolvedSheet(reload).marks.map(m=>m.symbol),['Bm','D']);
+  const html=exportThreeTrackHtml(reload,'final');
+  assert.equal((html.match(/class="final-name"/g)??[]).length,2);
+  assert.ok(!html.includes('Cmaj7'));
+  assert.equal(resolvedSheet(adoptSource(reload,'analysis')).marks.find(m=>m.lyricId==='repeat')?.symbol,'D');
+  const removed=changeFinalMark(edited,selected,null);
+  assert.equal(resolvedSheet(adoptSource(removed,'pdf')).marks.length,1);
+  assert.equal(resolvedSheet(adoptSource(removed,'pdf',true)).marks.length,2);
+});
+test('vocal onset, manual cue and printed anchor stay independent for repeated lyrics',()=>{
+  const p=project();
+  const l={...p.lyrics[0],text:'潮声又落下'};
+  p.lyrics=[l,{...l,id:'repeat',start:8,end:12}];
+  p.guitarChords=p.lyrics.map(line=>chord({id:'pdf-'+line.id,symbol:'Bm',lyricId:line.id,charOffset:3,status:'candidate'}));
+  p.lyricAlignment={state:'complete',stage:'',progress:100,lines:[],warnings:[],error:null,detectedSegments:p.lyrics.map(line=>({
+    id:line.id,text:line.text,start:line.start,end:line.end,confidence:1,
+    words:[{text:'潮声又',start:line.start,end:line.start+.8,confidence:.9},{text:'落下',start:line.start+1,end:line.start+2,confidence:.95}]
+  }))};
+  const base=adoptSource(p,'pdf');
+  const m=resolvedSheet(base).marks[1];
+  assert.equal(m.vocalOnset,9);
+  const edited=changeFinalMark(base,m,{...m,manualCue:8.75});
+  const marks=resolvedSheet(JSON.parse(JSON.stringify(edited))).marks;
+  assert.deepEqual(marks.map(x=>[x.token,x.vocalOnset,x.time]),[['落',2,2],['落',9,8.75]]);
+  const html=exportThreeTrackHtml(edited,'final');
+  assert.match(html, /class="final-name" data-cue="8.75">Bm/);
+  assert.equal(exportThreeTrackHtml(base,'final').replace(/ data-cue="[^"]+"/g,''),
+    html.replace(/ data-cue="[^"]+"/g,''));
+});
+test('lyrics with no audio timing keep their written chord positions through alignment',()=>{
+  const p=project();
+  const l=p.lyrics[0];
+  l.timePending=true;
+  const m=sheetCandidates(p,'pdf')[0];
+  assert.equal(m.time,null);
+  assert.equal(atWord(m,l,0).time,null);
+  const sheet=adoptSource(p,'pdf');
+  const timed={...sheet,lyrics:[{...l,timePending:false,start:2,end:6}]};
+  assert.ok(resolvedSheet(timed).marks.every(m=>m.time!=null && m.time>=2));
+  const renamed={...timed,lyrics:[{...l,text:'完全改写'}]};
+  assert.ok(resolvedSheet(renamed).marks.every(m=>m.kind==='pending'));
+});
 
+
+test('MP3 and line-timed lyrics produce a grid-derived sheet with no PDF, exact cue and reviewable word estimates', () => {
+  const p=project();
+  p.guitarChords=[];
+  p.lyrics=[{...p.lyrics[0],text:'柔和舒展',start:1,end:5}];
+  p.chords=[{...p.chords[0],id:'intro',bar:1,beat:1,label:'G'},
+    {...p.chords[0],id:'bminor',bar:2,beat:3,label:'Bm'},
+    {...p.chords[0],id:'outro',bar:4,beat:1,label:'A'}];
+  const fresh=resolvedSheet(p).marks;
+  assert.deepEqual(fresh.map(m=>m.kind),['instrumental','lyric','instrumental']);
+  assert.deepEqual([fresh[1].symbol,fresh[1].time,fresh[1].token,fresh[1].estimated],['Bm',3,'舒',true]);
+  assert.equal(gridLyricParts(p,p.lyrics[0]).find(s=>s.mark)?.mark?.symbol,'Bm');
+  const drag=preserveChordWordsOnMove(p,{...p,chords:p.chords.map(c=>c.id==='bminor'?{...c,beat:1}:c)});
+  assert.deepEqual(resolvedSheet(drag).marks.filter(m=>m.eventId==='bminor').map(m=>[m.token,m.time,m.estimated]),[['舒',2,true]]);
+  const fixed=changeFinalMark(p,fresh[1],atWord(fresh[1],p.lyrics[0],2));
+  const moved={...fixed,chords:fixed.chords.map(c=>c.id==='bminor'?{...c,beat:2.5,label:'Bm7'}:c)};
+  const saved:Project=JSON.parse(JSON.stringify(moved));
+  const mark=resolvedSheet(saved).marks.find(m=>m.eventId==='bminor')!;
+  assert.deepEqual([mark.symbol,mark.time,mark.offset,mark.token],['Bm7',2.75,2,'舒']);
+  assert.deepEqual(resolvedSheet(fixed).marks.filter(m=>m.eventId==='bminor').map(m=>m.time),[3]);
+  assert.deepEqual(saved.manualFills,p.manualFills);
+  assert.equal(resolvedSheet({...saved,chords:saved.chords.filter(c=>c.id!=='bminor')}).marks.length,2);
+});
+
+test('a PDF import stays a reference; legacy adopted print marks migrate to editable grid events', () => {
+  const p=project();
+  assert.deepEqual(resolvedSheet(p).marks.map(m=>m.symbol),['Cmaj7']);
+  const pdf=sheetCandidates(p,'pdf')[0];
+  const old:Project={...p,finalSheet:{source:'pdf',marks:[{...pdf,manualCue:2.5,edited:true}],removed:['removed-entry']}};
+  const migrated=materializeSheet(old);
+  assert.deepEqual(migrated.chords.map(c=>[c.label,c.bar,c.beat]),[[pdf.symbol,2,2]]);
+  assert.deepEqual(migrated.finalSheet?.removed,['removed-entry']);
+  assert.equal(materializeSheet(migrated),migrated);
+  assert.deepEqual(materializeSheet(JSON.parse(JSON.stringify(old))).chords,migrated.chords);
+  assert.deepEqual(migrated.finalSheet?.analysisChords,p.chords);
+});
+
+test('verified vocal phrase ends early inside a long LRC line; following harmony belongs to the instrumental row',()=>{
+  const p=project(),line={...p.lyrics[0],start:1,end:10,text:'窗前'};
+  p.lyrics=[line];p.chords=[{...p.chords[0],id:'tail',bar:4,beat:1}];
+  p.lyricAlignment={state:'complete',stage:'',progress:100,lines:[],warnings:[],error:null,detectedSegments:[{
+    id:'one',start:1,end:2,text:'窗前',confidence:.9,words:[{text:'窗前',start:1,end:2,confidence:.9}]}]};
+  const m=resolvedSheet(p).marks[0];
+  assert.equal(m.kind,'instrumental');
+  assert.equal(m.afterLyric,line.id);
+});
+
+test('a lyric pickup before the first downbeat keeps its audible cue after saving',()=>{
+  const p=project();p.offset=2;
+  const legacy=sheetCandidates(p,'pdf')[0];
+  const old={...p,finalSheet:{source:'pdf' as const,removed:[],marks:[{...legacy,manualCue:.75,edited:true}]}};
+  const migrated=materializeSheet(old);
+  assert.equal(migrated.chords[0].pickupTime,.75);
+  assert.equal(resolvedSheet(migrated).marks[0].time,.75);
+});
 function project(): Project {
   return {
     id: 'synthetic',
@@ -106,14 +214,10 @@ test('a guitar chord renders over its lyric character, not the start of the bar'
   assert.ok(lamp);
   assert.equal(lamp.token, '灯');
   assert.equal(lamp.charOffset, 2);
-  assert.equal(lamp.leftRatio, 2 / LYRIC.length);
-  assert.ok(lamp.leftRatio > 0);
   assert.equal(lamp.label, '待校对');
   assert.equal(guitarChordStatusLabel('candidate'), '待校对');
   assert.equal(marks.some(mark => mark.id === 'loose'), false);
-  const style = guitarChordMarkStyle(0, 100, 40, lamp);
-  assert.equal(style.left, `calc(0% + ${2 / LYRIC.length} * 100%)`);
-  const html = renderToStaticMarkup(createElement(GuitarChordMarkButton, { mark: lamp, left: style.left, top: style.top, onEdit: () => undefined }));
+  const html = renderToStaticMarkup(createElement(GuitarChordMarkButton, { mark: lamp, onEdit: () => undefined }));
   assert.match(html, /data-lyric-token="灯"/);
   assert.match(html, /data-char-offset="2"/);
   assert.match(html, /data-status="candidate"/);
@@ -127,7 +231,7 @@ test('a guitar chord renders over its lyric character, not the start of the bar'
   assert.match(html, /class="guitar-chord-symbol">A</);
   const accepted = marks.find(mark => mark.symbol === 'E7');
   assert.ok(accepted);
-  const acceptedHtml = renderToStaticMarkup(createElement(GuitarChordMarkButton, { mark: accepted, left: '0%', top: 0, onEdit: () => undefined }));
+  const acceptedHtml = renderToStaticMarkup(createElement(GuitarChordMarkButton, { mark: accepted, onEdit: () => undefined }));
   assert.match(acceptedHtml, /aria-label="E7 已确认"/);
   assert.equal(acceptedHtml.includes('待校对'), false);
   assert.equal(acceptedHtml.includes('<small'), false);
@@ -257,7 +361,7 @@ test('lyric text changes release links the way the saved project does, without m
   assert.equal(split.manualFills, before.manualFills);
 });
 
-test('transpose keeps chord quality and export does not paint guitar chords into the rehearsal score', () => {
+test('transposition keeps chord quality and the grid prints only the active chord track', () => {
   const before = project();
   const shifted = transposeProject(before, 2);
   assert.equal(shifted.guitarChords?.find(item => item.id === 'keep')?.symbol, 'C#m');
@@ -266,7 +370,6 @@ test('transpose keeps chord quality and export does not paint guitar chords into
   assert.equal(shifted.bassEvents?.[0].pitchClass, 9);
   assert.equal(before.guitarChords?.[0].symbol, 'Bm');
   const html = exportThreeTrackHtml(before);
-  assert.equal(html.includes('guitar-chord'), false);
-  assert.equal(html.includes('待校对'), false);
-  assert.equal(html.includes('>E7<'), false);
+  assert.match(html, /class="chord-name">Cmaj7</);
+  assert.doesNotMatch(html, /<ruby class="reference-chord">/);
 });

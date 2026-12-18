@@ -157,6 +157,18 @@ input[type=range], input[type=checkbox], progress { accent-color: var(--accent);
   color: var(--accent); background: var(--ice-wash); border-color: var(--accent);
 }
 .listen-dock > small { color: var(--muted); }
+.transport-controls > .listen-toggle { display:none; }
+@media screen and (max-width:650px) {
+  .transport-controls > .listen-toggle { display:inline-flex; min-height:36px; min-width:32px; align-items:center; justify-content:center; }
+  .transport-controls > .listen-toggle[aria-expanded=true] { color:var(--accent); }
+  .apple-app .transport-controls { gap:clamp(9px,4vw,20px); }
+  .apple-app .listen-dock:not([data-open=true]) { display:none; }
+  .apple-app .listen-dock { max-height:calc(100dvh - 120px); overflow:auto; }
+}
+@media screen and (max-width:350px) {
+  .apple-app .topbar .top-actions { gap:4px; }
+  .apple-app .topbar .top-actions .primary { padding-inline:7px; }
+}
 
 .playlist-nav > button.active, .library-classifications > button.active,
 .sidebar-song-row .selected, .library-song-row.current {

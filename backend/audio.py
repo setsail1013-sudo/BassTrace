@@ -343,7 +343,6 @@ def analyze_basic(project: Project, original: Path) -> dict:
     warnings.extend([
         f"调性候选：{key}（相似度 {key_confidence:.0%}）；和弦由全混音色度估计，需校正转位及复杂和弦。",
         "段落目前按 8 小节粗分，尚未自动识别主歌/副歌；请根据试听修改名称与边界。",
-        "本次音乐分析不自动生成歌词。可导入 LRC，或使用独立歌词识别与对齐工具。",
     ])
     return {"bpm": bpm, "offset": offset, "key": key, "originalKey": key,
             "chords": chords, "sections": sections, "warnings": warnings}
@@ -492,21 +491,25 @@ def recommend_fingering(notes: list[Note]) -> list[Note]:
 
 def transcribe_bass(path: Path) -> list[Note]:
     samples, rate = read_mono(path, 11025)
-    window, hop = 2048, 220
-    if len(samples) < window:
+    window, hop, fft_size = 2048, 220, 8192
+    if len(samples) < rate * .1:
         return []
-    frames = np.lib.stride_tricks.sliding_window_view(samples, window)[::hop]
-    energy = np.sqrt(np.mean(frames ** 2, axis=1))
+    # Center each pitch window on its timestamp. Estimate onsets from a much
+    # shorter window so that a long low-frequency FFT does not anticipate notes.
+    padded = np.pad(samples, window // 2)
+    frames = np.lib.stride_tricks.sliding_window_view(padded, window)[::hop]
+    attacks = frames[:, window // 2 - hop:window // 2 + hop]
+    energy = np.sqrt(np.einsum("ij,ij->i", attacks, attacks) / (2 * hop))
     threshold = max(.0004, float(np.percentile(energy, 85)) * .08)
-    frequencies = np.fft.rfftfreq(window, 1 / rate)
+    frequencies = np.fft.rfftfreq(fft_size, 1 / rate)
     midi_candidates = np.arange(28, 68)
     fundamentals = 440 * 2 ** ((midi_candidates - 69) / 12)
     pitches, confidence = [], []
     for start in range(0, len(frames), 256):
-        spectrum = np.abs(np.fft.rfft(frames[start:start + 256] * np.hanning(window), axis=1))
+        spectrum = np.abs(np.fft.rfft(frames[start:start + 256] * np.hanning(window), n=fft_size, axis=1))
         scores = np.zeros((len(spectrum), len(midi_candidates)))
         for harmonic, weight in ((1, 1), (2, .55), (3, .3)):
-            positions = fundamentals * harmonic / (rate / window)
+            positions = fundamentals * harmonic / (rate / fft_size)
             bins = np.clip(np.floor(positions).astype(int), 1, len(frequencies) - 2)
             fraction = positions - bins
             # Interpolate at the actual frequency. Taking the maximum across
@@ -514,8 +517,11 @@ def transcribe_bass(path: Path) -> list[Note]:
             magnitude = spectrum[:, bins] * (1 - fraction) + spectrum[:, bins + 1] * fraction
             scores += magnitude * weight
         chosen = np.argmax(scores, axis=1)
-        pitches.extend(midi_candidates[chosen].tolist())
-        confidence.extend((scores[np.arange(len(scores)), chosen] / np.maximum(scores.sum(axis=1), 1e-10)).tolist())
+        strength = scores[np.arange(len(scores)), chosen]
+        # Reject unpitched noise and loud overtones outside the bass register.
+        floor = np.maximum(np.linalg.norm(spectrum, axis=1) * .12, spectrum.max(axis=1) * .45)
+        pitches.extend(midi if valid else None for midi, valid in zip(midi_candidates[chosen].tolist(), strength > floor))
+        confidence.extend((strength / np.maximum(scores.sum(axis=1), 1e-10)).tolist())
     notes = []
     active = None
     start_index = 0
@@ -524,7 +530,7 @@ def transcribe_bass(path: Path) -> list[Note]:
         # A sharp amplitude rise at the same pitch starts a repeated note.
         attack = index > 0 and index < len(frames) and energy[index] > energy[index - 1] * 1.8
         if pitch != active or (attack and active is not None) or index == len(frames):
-            duration = (index - start_index) * hop / rate
+            duration = (min(index * hop, len(samples)) - start_index * hop) / rate
             if active is not None and duration >= .10:
                 start_time = start_index * hop / rate
                 notes.append(Note(id=f"analysis-note-{len(notes)}", midi=active, start=round(start_time, 3),

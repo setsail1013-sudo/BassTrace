@@ -1,15 +1,15 @@
 import { addLyricAnchor,lyricFragments,lyricMarks,removeLyricMark } from './lyric-marks';
+import { gridLyricParts, resolvedSheet } from './final-sheet';
 import { topEvents } from './top-track';
 import { Presence } from './motion';
-import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import type { CSSProperties, KeyboardEvent, PointerEvent } from 'react';
 import { Plus, Repeat2, Pencil, Trash2, X, Check } from 'lucide-react';
 import { ChordLane } from './ChordLane';
-import { GuitarChordMarkButton } from './GuitarChordMark';
-import { guitarChordMarkStyle, guitarChordsOnLyric } from './guitar-chords';
+// Lyric anchors are displayed on the lyric text; the chord name lives on the top track.
 import type { Project, Chord, Lyric, ManualFillNote, Section } from './music';
-import { beatsPerBar, displaySections, positionToTime, timeToPosition, formatTime } from './music';
+import { chordTime, positionChord, beatsPerBar, displaySections, positionToTime, timeToPosition, formatTime } from './music';
 import { orderedLyrics, moveLyricWithPush, nudgeLyric, beatIndex, timeAtBeat, type LyricFootprints, splitLyric, mergeLyricPrevious, addManualFill, setFillLinesBatch, setFillOctave, setFillDigit, deleteFillNotes, moveManualFill, scoreRows, rowTimePercent, rowPercentTime } from './tracks';
 import { fillLayoutGroups, fillLayoutRows, layoutCompactFills, type FillPlacement } from './fill-layout';
 import { connectionError, fillTechniqueLabels, layoutFillConnections, setFillTechnique, type FillConnectionKind, type FillTechnique, type FillConnectionPath } from './fill-techniques';
@@ -172,8 +172,8 @@ export function ThreeTrackScore(props: Props) {
     if (object.kind === 'chord' && p.topTrack === 'bass') { const note = p.bassEvents?.find(n => n.id === object.id); if (note) moveBass(object.id, timeAtBeat(p, beatIndex(p, note.start) + beats)); return; }
     if (object.kind === 'chord') onEdit(current => ({ ...current, chords: current.chords.map(c => {
       if (c.id !== object.id) return c;
-      const at = timeToPosition(current, Math.max(0, Math.min(current.duration - .001, timeAtBeat(current, beatIndex(current, positionToTime(current, c.bar, c.beat)) + beats))));
-      return { ...c, ...at, locked: true, source: 'manual' };
+      const at = Math.max(0, Math.min(current.duration - .001, timeAtBeat(current, beatIndex(current,chordTime(current,c)) + beats)));
+      return {...positionChord(current,c,at),locked:true,source:'manual'};
     }) }));
   }
   function moveBass(id: string, target: number) {
@@ -302,7 +302,8 @@ export function ThreeTrackScore(props: Props) {
     const lane = (event.target as HTMLElement).closest<HTMLElement>('[data-track]');
     if (lane && event.detail) { const rect = lane.getBoundingClientRect(); setCursor(Math.max(0, Math.min(p.duration, rowPercentTime(p, Number(lane.dataset.startBar), Number(lane.dataset.endBar), (event.clientX - rect.left) / rect.width * 100)))); }
   }}>
-    <div className="track-intro no-print"><button type="button" className="fill-multiselect" aria-pressed={multiSelect} onClick={()=>setMultiSelect(!multiSelect)}>多选加花</button><span>{p.topTrack === 'bass' ? '贝斯音名' : '和弦'} · 手写加花 · 歌词</span><small>歌词碰到才推 · 句首空格／退格调 ¼ 拍 · 双空格拆分 · F1 快捷键</small></div>
+    <div className="track-intro no-print"><button type="button" className="fill-multiselect" aria-pressed={multiSelect} onClick={()=>setMultiSelect(!multiSelect)}>多选加花</button><span>{p.topTrack === 'bass' ? '贝斯音名' : '歌曲和弦'} · 手写加花 · 歌词</span>
+      {(p.topTrack==='bass'||!!p.bassEvents?.length)&&<button className="text-action" onClick={()=>onEdit(current=>({...current,topTrack:current.topTrack==='bass'?'chords':'bass'}))}>{p.topTrack==='bass'?'切到歌曲和弦':'切到贝斯音名'}</button>}<small>{p.topTrack!=='bass' && resolvedSheet(view).marks.some(m=>m.estimated) ? '虚线字位待核对 · ' : ''}歌词碰到才推 · 句首空格／退格调 ¼ 拍 · 双空格拆分 · F1 快捷键</small></div>
     {marquee && <div className="fill-marquee no-print" style={marquee} aria-hidden="true"/>}
     {sections.map((section, index) => <section className="sheet-section" key={section.id}>
       <div className="sheet-section-heading" data-section-id={section.id}><div><span>{String(index + 1).padStart(2, '0')}</span><h3>{label(section, index)}</h3><small>{section.endBar - section.startBar + 1} 小节</small></div><div className="no-print"><button title="循环此段落" onClick={() => props.onLoop(section)}><Repeat2 size={15}/></button><button title="编辑段落 · F2" onClick={() => props.onSectionEdit(section.id)}><Pencil size={14}/></button></div></div>
@@ -324,11 +325,11 @@ export function ThreeTrackScore(props: Props) {
             {current && <i className="score-playhead no-print" aria-label="当前节拍" style={{ left: `${rowTimePercent(view, row.startBar, row.endBar, props.time)}%` }}/>} 
             {!props.playing && cursor !== null && cursor >= start && cursor < end && <i className="edit-cursor no-print" aria-label="谱面光标" style={{ left: `${rowTimePercent(view, row.startBar, row.endBar, cursor)}%` }}/>} 
             <div className="chord-track" data-track="chord" data-start-bar={row.startBar} data-end-bar={row.endBar} onDragOver={event => event.preventDefault()} onDrop={event => {
-              event.preventDefault(); const [kind, id] = event.dataTransfer.getData('text/plain').split(':'); if (kind !== 'chord') return;
+              event.preventDefault(); const [kind, id] = event.dataTransfer.getData('text/plain').split(/:(.*)/s); if (kind !== 'chord') return;
               const bounds = event.currentTarget.getBoundingClientRect(), t = rowPercentTime(p, row.startBar, row.endBar, (event.clientX - bounds.left) / bounds.width * 100), at = timeToPosition(p, t);
               if (p.topTrack === 'bass') { moveBass(id, t); return; }
               const beat = Math.max(1, Math.min(beatsPerBar(p) + .75, Math.round(at.beat * 4) / 4));
-              onEdit(current => ({ ...current, chords: current.chords.map(c => c.id === id ? { ...c, bar: Math.max(1, at.bar), beat, locked: true, source: 'manual' } : c) }));
+              onEdit(current => ({ ...current, chords: current.chords.map(c => c.id === id ? {...positionChord(current,c,at.bar<1?t:positionToTime(current,at.bar,beat)),locked:true,source:'manual'} : c) }));
             }}><ChordLane chords={chords} beats={beats} degree={props.degree} songKey={view.key} fontSize={printing ? scoreStyle.topPrintSize*4/3 : props.fontSize} onEdit={props.onChordEdit} labelFormatter={chord => topEventLabel(view, chord, props.degree)} anchorPercent={chord => rowTimePercent(view, row.startBar, row.endBar, topEventTime(view, chord))}/></div>
             <FillLane p={view} startBar={row.startBar} endBar={row.endBar} placements={fillLayout.items.filter(n => n.row === row.startBar)} connections={connections.filter(n => n.row === row.startBar)} height={fillLayout.heights[row.startBar] ?? 60} selection={selectedFills} onSeek={props.onSeek} onSelect={selectFill} onPointerDown={startDrag} onMarquee={startMarquee} multiSelect={multiSelect} onEmpty={event => {
               if (drag?.moved || (event.target as HTMLElement).closest('button,input,.fill-input-box')) return;
@@ -369,8 +370,9 @@ function useLaneLayout(signature: string, fontSize: number, items: { id: string;
       // Use the rendered lyric style, including font weight, padding, CJK shaping and
       // explicit newlines. Canvas estimates can put the last character on an
       // unaccounted line when the browser lays out fractional print-font sizes.
-      const probe = document.createElement('button');
-      probe.type = 'button'; probe.tabIndex = -1; probe.className = 'lyric track-lyric';
+      const displayed = new Map([...element.querySelectorAll<HTMLElement>('.track-lyric[data-lyric-id]')].map(el => [el.dataset.lyricId, el]));
+      const probe = document.createElement('span');
+      probe.tabIndex = -1; probe.className = 'lyric track-lyric';
       probe.setAttribute('aria-hidden', 'true');
       Object.assign(probe.style, { visibility: 'hidden', pointerEvents: 'none', maxWidth: 'none', minWidth: '0', top: '0' });
       probe.style.setProperty('--track-left', '0%');
@@ -379,8 +381,12 @@ function useLaneLayout(signature: string, fontSize: number, items: { id: string;
       const heightPerLine = parseFloat(actual.lineHeight) || lineHeight * size / fontSize;
       const ends: number[] = [], heights: number[] = [], provisional: (Placed & { row: number })[] = [];
       for (const item of items) {
-        const left = Math.max(0, Math.min(width - 12, item.percent / 100 * width));
-        probe.textContent = item.text; probe.style.width = 'max-content';
+        const displayedLyric = displayed.get(item.id);
+        if (displayedLyric) probe.replaceChildren(...[...displayedLyric.childNodes].map(node => node.cloneNode(true)));
+        else probe.textContent = item.text;
+        probe.style.width = 'max-content';
+        const minWidth = Math.max(12, ...[...probe.querySelectorAll('ruby')].map(ruby => Math.ceil(ruby.getBoundingClientRect().width) + 2));
+        const left = Math.max(0, Math.min(width - minWidth, item.percent / 100 * width));
         const labelWidth = Math.max(item.minWidth ?? 8, Math.ceil(probe.getBoundingClientRect().width) + 2);
         const available = Math.max(12, width - left), boxWidth = Math.min(available, labelWidth);
         probe.style.width = `${boxWidth}px`;
@@ -422,29 +428,24 @@ export function FillDigit({ note }: { note: ManualFillNote }) {
 
 function LyricLane({ onMarkSeek,onEditProject,onGuitarChordEdit,p, startBar, endBar, start, end, fontSize, editing, onEditing, onPointerDown, onSeek, onCommit, onSplit, onMerge, onNudge }: { onMarkSeek:(time:number)=>void;onEditProject:(fn:(p:Project)=>Project)=>void;onGuitarChordEdit:(id:string)=>void;p: Project; startBar: number; endBar: number; start: number; end: number; fontSize: number; editing: string | null; onEditing: (id: string | null) => void; onPointerDown: (event: PointerEvent<HTMLElement>, kind: Drag['kind'], id: string, time: number) => void; onSeek: (time: number) => void; onCommit: (id: string, text: string) => void; onSplit: (id: string, caret: number, text: string) => boolean; onMerge: (id: string, text: string) => boolean; onNudge: (id: string, beats: number, text: string) => boolean }) {
   const lyrics = orderedLyrics(p).filter(l => l.start >= start - 1e-8 && l.start < end - 1e-8);
-  const items = lyrics.map(l => ({ id: l.id, text: l.text, percent: rowTimePercent(p, startBar, endBar, Math.max(start, l.start)) }));
+  const items = lyrics.map(l => ({ id: l.id, text: l.text, parts: p.topTrack==='bass' ? lyricFragments(p,l) : gridLyricParts(p,l), percent: rowTimePercent(p, startBar, endBar, Math.max(start, l.start)) }));
   const layout = useLaneLayout(JSON.stringify(items), fontSize, items, fontSize * 1.55, 0);
-  const chordPad = 64;
-  let shift = 0;
-  const tops = new Map<string, number>();
-  for (const lyric of lyrics) {
-    const base = layout.placed.find(item => item.id === lyric.id)?.top ?? 0;
-    if (guitarChordsOnLyric(p, lyric).length) shift += chordPad;
-    tops.set(lyric.id, base + shift);
-  }
-  return <div className="editable-lyric-track" data-empty={!lyrics.length} data-guitar-chords={shift > 0} data-track="lyric" data-start-bar={startBar} data-end-bar={endBar} ref={layout.ref} style={{ minHeight: layout.height + shift + (editing&&lyrics.some(l=>l.id===editing)?270:10) }}>
-    {lyrics.map(l => {
+  return <div className="editable-lyric-track" data-empty={!lyrics.length} data-guitar-chords={false} data-track="lyric" data-start-bar={startBar} data-end-bar={endBar} ref={layout.ref} style={{ minHeight: layout.height + (editing&&lyrics.some(l=>l.id===editing)?270:10) }}>
+    {lyrics.map((l, index) => {
       const at = layout.placed.find(item => item.id === l.id);
-      const top = tops.get(l.id) ?? 0;
+      const top = at?.top ?? 0;
       const style = { left: `${at?.left ?? rowTimePercent(p, startBar, endBar, l.start)}%`, top, width: `${at?.width ?? 100}%` };
-      const marks = guitarChordsOnLyric(p, l);
-      return <Fragment key={l.id}>
-        {marks.map(mark => {
-          const position = guitarChordMarkStyle(at?.left ?? rowTimePercent(p, startBar, endBar, l.start), at?.width ?? 100, top, mark);
-          return <GuitarChordMarkButton key={mark.id} mark={mark} left={position.left} top={position.top} onEdit={onGuitarChordEdit} />;
+      if (editing === l.id) return <InlineLyric key={l.id} project={p} onEditProject={onEditProject} lyric={l} style={style} onCommit={text => onCommit(l.id, text)} onClose={() => onEditing(null)} onSplit={(caret, text) => onSplit(l.id, caret, text)} onMerge={text => onMerge(l.id, text)} onNudge={(beats, text) => onNudge(l.id, beats, text)}/>;
+      return <div key={l.id} role="group" aria-label={l.text} tabIndex={0} className="lyric track-lyric" data-lyric-id={l.id} data-start={l.start} data-end={l.end} style={{...style,'--track-left':style.left} as CSSProperties} onPointerDown={event => onPointerDown(event, 'lyric', l.id, l.start)} onClick={() => onSeek(l.start)} onKeyDown={event=>{if(event.key==='Enter'&&event.target===event.currentTarget){event.preventDefault();onSeek(l.start);}}} onDoubleClick={() => onEditing(l.id)} title={`${l.text} · ${formatTime(l.start)} · 双击 / F2 编辑 · 拖动碰到才推`}>
+        {items[index].parts.map((part, i) => {
+          if(!part.mark) return part.text;
+          const mark=part.mark;
+          const estimated='estimated' in mark && mark.estimated===true;
+          const chordLabel='symbol' in mark ? String(mark.symbol)+' · ' : '';
+          return <span key={i} className={'lyric-change-mark'+(estimated?' estimated-anchor':'')} data-linked-event={mark.eventId}
+            title={chordLabel+(estimated?'句内字位待核对':'已关联字位')+' · 点击试听'} onClick={e=>{e.stopPropagation();onMarkSeek(mark.time);}}>{part.text}</span>;
         })}
-        {editing === l.id ? <InlineLyric project={p} onEditProject={onEditProject} lyric={l} style={style} onCommit={text => onCommit(l.id, text)} onClose={() => onEditing(null)} onSplit={(caret, text) => onSplit(l.id, caret, text)} onMerge={text => onMerge(l.id, text)} onNudge={(beats, text) => onNudge(l.id, beats, text)}/> : <button className="lyric track-lyric" data-lyric-id={l.id} data-start={l.start} data-end={l.end} style={{...style,'--track-left':style.left} as CSSProperties} onPointerDown={event => onPointerDown(event, 'lyric', l.id, l.start)} onClick={() => onSeek(l.start)} onDoubleClick={() => onEditing(l.id)} title={`${l.text} · ${formatTime(l.start)} · 双击 / F2 编辑 · 拖动碰到才推`}>{lyricFragments(p,l).map((part,i)=>part.mark?<span key={i} className="lyric-change-mark" data-linked-event={part.mark.eventId} title="换音字词 · 点击试听关联位置" onClick={e=>{e.stopPropagation();onMarkSeek(part.mark!.time);}}>{part.text}</span>:part.text)}</button>}
-      </Fragment>;
+      </div>;
     })}
   </div>;
 }

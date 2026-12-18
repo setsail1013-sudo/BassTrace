@@ -14,9 +14,11 @@ httpx==0.28.1
 idna==3.20
 numpy==2.5.3
 opentelemetry-api==1.45.1
+pillow==13.0.0
 pycparser==3.11
 pydantic==2.14.0
 pydantic_core==2.50.0
+pypdfium2==5.15.2
 python-multipart==0.0.32
 scipy==1.18.1
 soundfile==0.14.0

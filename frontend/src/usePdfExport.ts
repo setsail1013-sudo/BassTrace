@@ -1,16 +1,32 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Project } from './music';
 import { readScoreStyle } from './score-style';
 
-export function usePdfExport(project: Project | null, mode: 'chart' | 'structure', degree: boolean) {
+export function usePdfExport(project: Project | null, mode: 'chart' | 'structure' | 'final', degree: boolean) {
   const [busy,setBusy]=useState(false),[error,setError]=useState(''),[preview,setPreview]=useState<string|null>(null);
   const cache=useRef<{key:string;url:string}|null>(null),request=useRef<AbortController|null>(null);
+  const key=useMemo(()=>{
+    const p=project;
+    return p ? JSON.stringify([p.id,p.title,p.artist,p.key,p.originalKey,p.keyAnalysis,p.lyricAnchors,
+      p.lyricAlignment?.detectedSegments,p.performanceNotes,p.bpm,p.offset,p.beatTimes,p.meter,p.duration,
+      p.sections,p.chords,p.bassEvents,p.topTrack,p.manualFills,p.lyrics,p.finalSheet,p.guitarChords,readScoreStyle(p),mode,degree]) : '';
+  },[project,mode,degree]);
   useEffect(()=>()=>{request.current?.abort();if(cache.current)URL.revokeObjectURL(cache.current.url);cache.current=null;},[]);
-  useEffect(()=>{request.current?.abort();request.current=null;setBusy(false);setError('');setPreview(null);if(cache.current)URL.revokeObjectURL(cache.current.url);cache.current=null;},[project?.id]);
+  const layoutKey=JSON.stringify([project?.id,mode,degree,project&&readScoreStyle(project),
+    project?.performanceNotes?.includeInExport!==false]);
+  useEffect(()=>{
+    request.current?.abort();request.current=null;setBusy(false);setError('');
+  },[layoutKey]);
+  useEffect(()=>{
+    // The PDF uses the snapshot captured at click time. An autosave response
+    // may normalize that snapshot while the renderer is still working.
+    setPreview(null);
+    if(cache.current)URL.revokeObjectURL(cache.current.url);
+    cache.current=null;
+  },[key]);
   async function generate(action:'download'|'preview') {
     if(!project||request.current)return;
     const p={...project,scoreStyle:readScoreStyle(project)};
-    const key=JSON.stringify([p.id,p.title,p.artist,p.key,p.originalKey,p.keyAnalysis,p.lyricAnchors,p.lyricAlignment?.detectedSegments,p.performanceNotes,p.bpm,p.offset,p.beatTimes,p.meter,p.duration,p.sections,p.chords,p.bassEvents,p.topTrack,p.manualFills,p.lyrics,p.scoreStyle,mode,degree]);
     setError('');
     const controller=new AbortController();request.current=controller;setBusy(true);
     try {

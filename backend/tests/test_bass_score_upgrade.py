@@ -174,7 +174,21 @@ class BassScoreUpgradeTests(unittest.TestCase):
         self.assertEqual(order, ["separate", "analyze"])
         fullmix.assert_not_called()
         notes.assert_not_called()
-        self.assertEqual(storage.load(PROJECT_ID).topTrack, "bass")
+        saved = storage.load(PROJECT_ID)
+        self.assertEqual(saved.topTrack, "chords")
+        self.assertEqual(saved.harmonyAnalysis.state, "complete")
+
+    def test_separation_failure_keeps_first_harmony_draft(self):
+        self.fixture()
+        with (patch.object(adapters.DEFAULT.separator, "separate", side_effect=RuntimeError("分离不可用")),
+              self.assertLogs(level="ERROR")):
+            run_analysis(PROJECT_ID, AnalyzeRequest())
+        saved = storage.load(PROJECT_ID)
+        self.assertEqual(saved.harmonyAnalysis.state, "complete")
+        self.assertTrue(saved.chords)
+        self.assertEqual(saved.bassEvents, [])
+        self.assertEqual(saved.analysis.state, "error")
+        self.assertIn("和弦已就绪", saved.analysis.stage)
 
     def test_valid_cache_reused_force_separation_failure_never_falls_back(self):
         self.bass_file()

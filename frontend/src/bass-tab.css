@@ -1,0 +1,22 @@
+.bass-tab{margin:0 0 14px;font-size:13px;min-width:0}
+.bass-tab>summary{display:flex;align-items:center;gap:8px;list-style:none;cursor:pointer;color:var(--muted,#596074);min-height:32px}
+.bass-tab>summary span{background:#e5edfa;color:#214f91;border-radius:5px;padding:1px 6px;font-size:11px}
+.bass-tab>summary svg{margin-left:auto}
+.bass-tab[open]>summary svg{transform:rotate(180deg)}
+.bass-tab-panel{border-radius:14px;border:1px solid var(--line,#dadddf);background:var(--panel,#fff);padding:14px 18px}
+.bass-tab-panel p{margin:8px 0;line-height:1.6;color:#626671}
+.bass-tab-panel p[role=alert]{color:#a22b20}
+.bass-tab-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;margin:0}
+.bass-tab-controls strong{font-size:15px;margin-right:auto}
+.bass-tab-controls button,.bass-tab-controls select{display:inline-flex;gap:6px;align-items:center;min-height:34px;padding:4px 10px;border:1px solid var(--line,#ccd4df);border-radius:9px}
+.bass-tab-controls button[aria-pressed=true]{background:#e8f0ff;color:#174f9d}
+.bass-tab-scroll{overflow-x:auto;margin:8px 0;overscroll-behavior-x:contain}
+.bass-tab-row{display:flex;padding-block:4px}
+.bass-tab-bar{flex:1 0 0;border-inline-end:1px solid #aeb9c9;padding:0 10px 0 30px}
+.bass-tab-listen{font-size:12px;color:#345984;padding:6px 3px}
+.bass-tab-string{position:relative;display:flex;align-items:center;height:34px;background:linear-gradient(transparent 48%,#bcc3ce 48%,#bcc3ce 52%,transparent 52%)}
+.bass-tab-string b{position:absolute;left:-22px;font:500 13px monospace;color:#555967}
+.bass-tab-string button{position:absolute;transform:translateX(-50%);font:600 16px monospace;background:var(--panel,#fff);min-width:28px;height:29px;border-radius:7px;padding:2px 3px;color:#162f52}
+.bass-tab-string button:hover,.bass-tab-string button[aria-pressed=true]{background:#e2edff;color:#134f9e}
+.bass-tab-string button[aria-current=time]{color:white;background:#184b96}
+@media(max-width:650px){.bass-tab-panel{padding:10px}.bass-tab-controls button,.bass-tab-string{min-height:40px}}

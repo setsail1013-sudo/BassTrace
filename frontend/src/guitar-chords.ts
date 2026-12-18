@@ -6,6 +6,7 @@ accepted accuracy. `confirmed` and `manual` chords survive re-import.
 `charOffset` is a Unicode code point index, the same count as Python `len`.
  */
 import type { GuitarChord, GuitarChordSource, GuitarChordStatus, Lyric, Project } from './music.ts';
+import { materializeSheet } from './final-sheet';
 
 export const GUITAR_CHORD_IMPORT_PATH = (projectId: string) => `/api/projects/${encodeURIComponent(projectId)}/chords/import-pdf`;
 export const GUITAR_CHORD_PATCH_PATH = (projectId: string, chordId: string) => `/api/projects/${encodeURIComponent(projectId)}/guitar-chords/${encodeURIComponent(chordId)}`;
@@ -42,8 +43,6 @@ export interface PlacedGuitarChord {
   charOffset: number;
   token: string;
   status: GuitarChordStatus;
-  leftRatio: number;
-  widthRatio: number;
   section: string | null;
   /** Visible status. A candidate is never labeled as accepted. */
   label: '待校对' | '已确认' | '已手改';
@@ -77,20 +76,11 @@ export function codePoints(text: string): string[] {
   return Array.from(text);
 }
 
-function unitWidth(character: string): number {
-  if (/\s/u.test(character)) return 0.33;
-  if (/^[\u0000-\u007f]$/u.test(character)) return 0.55;
-  return 1;
-}
-
 /** `charOffset` selects one code point. Ordinary CJK indexes match a JavaScript index. */
-export function lyricCharacterAt(text: string, charOffset: number): { token: string; leftRatio: number; widthRatio: number } | null {
+export function lyricCharacterAt(text: string, charOffset: number): { token: string } | null {
   const chars = codePoints(text);
   if (!Number.isInteger(charOffset) || charOffset < 0 || charOffset >= chars.length) return null;
-  const widths = chars.map(unitWidth);
-  const total = widths.reduce((sum, width) => sum + width, 0) || 1;
-  const start = widths.slice(0, charOffset).reduce((sum, width) => sum + width, 0);
-  return { token: chars[charOffset], leftRatio: start / total, widthRatio: widths[charOffset] / total };
+  return { token: chars[charOffset] };
 }
 
 export function stepGuitarChordOffset(text: string, charOffset: number, direction: -1 | 1): number | null {
@@ -116,6 +106,8 @@ function parseStoredGuitarChord(entry: unknown): GuitarChord | null {
   const charOffset = Number.isInteger(row.charOffset) && (row.charOffset as number) >= 0 ? row.charOffset as number : null;
   return {
     id: row.id,
+    afterLyric: typeof row.afterLyric === "string" ? row.afterLyric : null,
+    printOrder: finiteOrNull(row.printOrder),
     symbol: row.symbol,
     section,
     lyricId,
@@ -144,7 +136,7 @@ export function readGuitarChords(project: { guitarChords?: unknown }): GuitarCho
 }
 
 export function normalizeGuitarChords<T extends Project>(project: T): T {
-  return { ...project, guitarChords: readGuitarChords(project) };
+  return materializeSheet({ ...project, guitarChords: readGuitarChords(project) }) as T;
 }
 
 export function placeGuitarChord(lyric: Pick<Lyric, 'id' | 'text'>, chord: GuitarChord): PlacedGuitarChord | null {
@@ -158,8 +150,6 @@ export function placeGuitarChord(lyric: Pick<Lyric, 'id' | 'text'>, chord: Guita
     charOffset: chord.charOffset,
     token: at.token,
     status: chord.status,
-    leftRatio: at.leftRatio,
-    widthRatio: at.widthRatio,
     section: chord.section,
     label: guitarChordStatusLabel(chord.status),
   };
@@ -175,13 +165,6 @@ export function guitarChordsOnLyric(project: Pick<Project, 'guitarChords'>, lyri
 export function isGuitarChordPlaced(project: Project, chord: GuitarChord): boolean {
   const lyric = project.lyrics.find(item => item.id === chord.lyricId);
   return !!lyric && !!placeGuitarChord(lyric, chord);
-}
-
-export function guitarChordMarkStyle(lyricLeftPercent: number, lyricWidthPercent: number, lyricTop: number, mark: PlacedGuitarChord): { left: string; top: number } {
-  return {
-    left: `calc(${lyricLeftPercent}% + ${mark.leftRatio} * ${lyricWidthPercent}%)`,
-    top: Math.max(0, lyricTop - 34),
-  };
 }
 
 /** Use the saved project from import. Do not merge again or invent times. */
@@ -273,11 +256,11 @@ async function requestJson(url: string, init: RequestInit, fetchImpl: typeof fet
   return body;
 }
 
-export async function importGuitarChordPdf(projectId: string, file: File, fetchImpl: typeof fetch = globalThis.fetch): Promise<GuitarChordImportResult> {
+export async function importGuitarChordPdf(projectId: string, file: File, fetchImpl: typeof fetch = globalThis.fetch, options?: {pdfLyrics:boolean; revision:number}): Promise<GuitarChordImportResult> {
   if (!file.size) throw new GuitarChordRequestError(EMPTY_FILE_DETAIL, 400);
   const body = new FormData();
   body.append('file', file, file.name);
-  const payload = await requestJson(GUITAR_CHORD_IMPORT_PATH(projectId), { method: 'POST', body }, fetchImpl);
+  const payload = await requestJson(GUITAR_CHORD_IMPORT_PATH(projectId) + (options ? `?lyricSource=${options.pdfLyrics ? "pdf":"existing"}&expectedRevision=${options.revision}` : ""), { method: 'POST', body }, fetchImpl);
   return parseGuitarChordImportResult(payload);
 }
 

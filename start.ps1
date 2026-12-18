@@ -94,7 +94,7 @@ try {
     Invoke-CheckedCommand -Executable $venvPython -Arguments @('-c', "import sys; assert sys.version_info >= (3, 11), 'Python 3.11 or newer is required'")
     $requirementsHash = Get-LocalFileHash $requirementsPath
     $pythonStamp = Join-Path $venvRoot '.basschart-requirements.sha256'
-    & $venvPython -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(name) is not None for name in ('fastapi', 'uvicorn', 'numpy', 'multipart', 'scipy', 'soundfile', 'httpx')) else 1)"
+    & $venvPython -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(name) is not None for name in ('fastapi', 'uvicorn', 'numpy', 'multipart', 'scipy', 'soundfile', 'httpx', 'pypdfium2', 'PIL')) else 1)"
     $pythonImportsReady = $LASTEXITCODE -eq 0
     if ($Reinstall -or -not $pythonImportsReady -or -not (Test-Stamp $pythonStamp $requirementsHash)) {
         Write-Host 'Installing Python dependencies (internet access may be required)...'

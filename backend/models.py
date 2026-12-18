@@ -32,6 +32,7 @@ class Section(Model):
 
 
 class Chord(Model):
+    pickupTime: float | None = Field(default=None, ge=0)
     id: str = Field(min_length=1, max_length=120)
     bar: int = Field(ge=1)
     beat: float = Field(ge=1, le=12)
@@ -72,6 +73,8 @@ class GuitarChord(Model):
     """
 
     id: str = Field(min_length=1, max_length=120)
+    afterLyric: str | None = Field(default=None, max_length=120)
+    printOrder: int | None = Field(default=None, ge=0)
     symbol: str = Field(min_length=1, max_length=40)
     section: str | None = Field(default=None, max_length=40)
     lyricId: str | None = Field(default=None, max_length=120)
@@ -136,6 +139,8 @@ class ScoreStyle(Model):
 
 
 class Lyric(Model):
+    timePending: bool = False
+    chartSection: str | None = Field(default=None, max_length=100)
     id: str = Field(min_length=1, max_length=120)
     text: str = Field(max_length=2000)
     start: float = Field(ge=0)
@@ -219,6 +224,7 @@ class AlignmentLine(Model):
 
 
 class LyricAlignment(Model):
+    fullRecording: bool = False
     state: Literal["idle", "running", "complete", "error"] = "idle"
     stage: str = "等待歌词识别与对齐"
     progress: float = Field(default=0, ge=0, le=100)
@@ -335,7 +341,33 @@ class LyricAnchor(Model):
         return self
 
 
+class FinalMark(Model):
+    estimated: bool = False
+    eventId: str | None = Field(default=None, max_length=120)
+    manualCue: float | None = Field(default=None, ge=0)
+    afterLyric: str | None = Field(default=None, max_length=120)
+    key: str = Field(min_length=1, max_length=400)
+    symbol: str = Field(min_length=1, max_length=40)
+    kind: Literal["lyric", "instrumental", "pending"]
+    lyricId: str | None = Field(default=None, max_length=120)
+    offset: int | None = Field(default=None, ge=0)
+    token: str = Field(default="", max_length=8)
+    time: float | None = Field(default=None, ge=0)
+    section: str = Field(default="", max_length=100)
+    edited: bool = False
+
+
+class FinalSheet(Model):
+    gridVersion: Literal[1] | None = None
+    analysisChords: list[Chord] | None = Field(default=None, max_length=100000)
+    source: Literal["pdf", "analysis"]
+    marks: list[FinalMark] = Field(default_factory=list, max_length=100000)
+    removed: list[str] = Field(default_factory=list, max_length=200000)
+
+
 class Project(Model):
+    chartReviewLyrics: list[str] = Field(default_factory=list, max_length=100000)
+    finalSheet: FinalSheet | None = None
     id: str
     title: str = Field(min_length=1, max_length=300)
     artist: str = Field(default="", max_length=300)
@@ -465,6 +497,12 @@ class AnalyzeRequest(Model):
     separate: bool = False
     transcribe: bool = False
     source: Literal["original", "bass", "uploaded_bass"] = "original"
+
+
+class LyricsImportRequest(Model):
+    lyrics: list[Lyric] = Field(min_length=1, max_length=100000)
+    originalText: str = Field(min_length=1, max_length=100000)
+    format: Literal["lrc", "txt"]
 
 
 class LyricsAlignRequest(Model):

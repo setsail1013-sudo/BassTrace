@@ -1,10 +1,9 @@
 """Rules for the guitar-chart layer. These tests do not measure OCR or alignment accuracy."""
 import json
-import os
+import io
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -14,6 +13,8 @@ from backend import storage
 from backend.chord_chart import (
     CANNOT_MATCH,
     COLLISION_WARNING,
+    ESTIMATED_TIMING,
+    PARTIAL_WARNING,
     Glyph,
     IMPORT_NOTE,
     NO_CHORDS,
@@ -23,8 +24,9 @@ from backend.chord_chart import (
     UNTIMED_GRID,
     WRONG_SONG,
     glyphs_to_candidates,
+    layout_items,
 )
-from backend.chord_pdf import ChartToolError, extract_glyphs, missing_tools, parse_bbox_html, parse_tesseract_tsv
+from backend.chord_pdf import extract_glyphs, parse_tesseract_tsv
 from backend.main import app
 from backend.models import (
     BassEvent, Chord, GuitarChord, Lyric, ManualFill, ManualFillNote, Marker, Note, Project,
@@ -63,6 +65,26 @@ def protected(project: Project) -> dict:
 
 def box(text, x, y, width=16, height=14, page=0) -> Glyph:
     return Glyph(text, x, y, x + width, y + height, page)
+
+
+def small_pdf(content: bytes) -> bytes:
+    """Create a standalone one-page text fixture with a real cross-reference table."""
+    objects = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+               b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Resources<</Font<</F1 4 0 R>>>>/Contents 5 0 R>>",
+               b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+               b"<</Length %d>>\nstream\n" % len(content) + content + b"\nendstream"]
+    doc = io.BytesIO(b"%PDF-1.4\n")
+    doc.seek(0, 2)
+    offsets = []
+    for i, obj in enumerate(objects, 1):
+        offsets.append(doc.tell())
+        doc.write(b"%d 0 obj\n" % i + obj + b"\nendobj\n")
+    xref = doc.tell()
+    doc.write(b"xref\n0 6\n0000000000 65535 f \n")
+    for offset in offsets:
+        doc.write(b"%010d 00000 n \n" % offset)
+    doc.write(b"trailer\n<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % xref)
+    return doc.getvalue()
 
 
 def characters(text, x, y, step=18):
@@ -122,6 +144,43 @@ class GuitarChordTests(unittest.TestCase):
                 f"/api/projects/{PROJECT_ID}/chords/import-pdf",
                 files={"file": ("chart.pdf", b"%PDF-1.4\n% synthetic chart\n", "application/pdf")},
             )
+
+    def test_pdf_lyrics_preserve_existing_times_and_leave_new_occurrences_untimed(self):
+        self.save(song())
+        base = f"/api/projects/{PROJECT_ID}"
+        files = {"file": ("ref.pdf", b"%PDF-1.4", "application/pdf")}
+        with patch("backend.guitar_chords.extract_glyphs", return_value=two_column_chart()):
+            preview = self.client.post(base + "/chords/preview-pdf", files=files).json()
+            response = self.client.post(base + "/chords/import-pdf?lyricSource=pdf", files=files)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()["project"]
+        self.assertEqual([line["text"] for line in result["lyrics"]], preview["lines"])
+        timed = {line["id"]: (line["start"], line["end"]) for line in result["lyrics"] if not line["timePending"]}
+        self.assertEqual(timed, {key: (start, end) for key, _, start, end in LYRICS})
+        self.assertEqual(sum(line["timePending"] for line in result["lyrics"]), 2)
+        for chord in result["guitarChords"]:
+            if chord["lyricId"] not in timed:
+                self.assertIsNone(chord["start"])
+
+    def test_old_client_put_preserves_final_choices(self):
+        project = song(finalSheet={"source":"pdf", "marks":[{"key":"pdf:L1:0:0","symbol":"D","kind":"lyric",
+                       "lyricId":"L1","offset":0,"token":"该","edited":True}],"removed":["pdf:former"]})
+        self.save(project)
+        old = project.model_dump(exclude={"finalSheet"})
+        response = self.client.put(f"/api/projects/{PROJECT_ID}", json=old)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(storage.load(PROJECT_ID).finalSheet, project.finalSheet)
+
+    def test_single_printed_line_aligns_to_three_separate_sung_occurrences(self):
+        repeated = [Lyric(id=str(i), text="潮声又落下", start=t, end=t+4, order=i)
+                    for i, t in enumerate((2, 12, 22))]
+        changed = Lyric(id="changed", text="潮声又停了", start=32, end=35, order=3)
+        glyphs = [box("副歌", 40, 20, 36), box("Bm", 40, 48), *characters("潮声又落下", 40, 72)]
+        result = glyphs_to_candidates(glyphs, song(lyrics=[*repeated, changed]), grid=False)
+        self.assertEqual([(c.lyricId, c.start, c.symbol) for c in result.chords],
+                         [(str(i), t, "Bm") for i, t in enumerate((2, 12, 22))])
+        self.assertEqual(len({c.id for c in result.chords}), 3)
+        self.assertIn("changed", result.review_ids)
 
     def test_symbol_grammar_accepts_chart_marks_only(self):
         accepted = (
@@ -238,6 +297,52 @@ class GuitarChordTests(unittest.TestCase):
         self.assertAlmostEqual(first.start, 10 + 4 * (2 / len(project.lyrics[0].text)))
         self.assertAlmostEqual(second.start, 10 + 4 * (7 / len(project.lyrics[0].text)))
 
+    def test_pdf_rows_cross_saved_fragments_and_split_a_single_lyric(self):
+        self.save(song(lyrics=[
+            Lyric(id="a", text="晚风", start=2, end=4),
+            Lyric(id="b", text="吹过，长街", start=5, end=10),
+            Lyric(id="c", text="灯火渐远", start=11, end=15),
+        ]))
+        glyphs = [box("G", 40, 24), box("A", 76, 24), *characters("晚风吹过", 40, 48),
+                  box("Em", 40, 84), box("D", 94, 84), *characters("长街灯火渐远", 40, 108)]
+        response = self.post_chart(glyphs)
+        self.assertEqual(response.status_code, 200, response.text)
+        chords = response.json()["added"]
+        self.assertEqual([(c["symbol"], c["lyricId"], c["charOffset"], c["start"]) for c in chords],
+                         [("G", "a", 0, 2), ("A", "b", 0, 5), ("Em", "b", 3, 8), ("D", "c", 1, 12)])
+        self.assertEqual(chords[1]["end"], chords[2]["start"])
+        self.assertIn(ESTIMATED_TIMING, response.json()["warnings"])
+
+    def test_absent_first_verse_phrase_does_not_take_the_next_verse_occurrence(self):
+        lines = ["晚风如歌", "清晨醒来", "晚风如歌", "路灯一盏盏渐远", "清晨醒来"]
+        self.save(song(lyrics=[Lyric(id=str(i), text=text, start=i * 4, end=i * 4 + 4)
+                               for i, text in enumerate(lines)]))
+        glyphs = []
+        for i, text in enumerate(["晚风如歌路灯一盏盏渐远", "清晨醒来"] * 2):
+            y = 30 + 70 * i
+            glyphs += [box("G", 40, y), *characters(text, 40, y + 24)]
+            if len(text) > 4:
+                glyphs.append(box("D", 40 + 18 * 4, y))
+        response = self.post_chart(glyphs)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn(PARTIAL_WARNING, response.json()["warnings"])
+        self.assertEqual([(c["symbol"], c["lyricId"]) for c in response.json()["added"]],
+                         [("G", "0"), ("G", "1"), ("G", "2"), ("D", "3"), ("G", "4")])
+
+    def test_observed_word_onset_takes_precedence_over_line_proportion(self):
+        project = song(lyrics=[Lyric(id="a", text="晚风吹过", start=2, end=9)], lyricAlignment={
+            "detectedSegments": [{"id": "seg", "text": "晚风吹过", "start": 2, "end": 9, "words": [
+                {"text": "晚风", "start": 2.1, "end": 3, "confidence": .9},
+                {"text": "吹过", "start": 7.8, "end": 8.4, "confidence": .9},
+            ]}],
+        })
+        self.save(project)
+        glyphs = [box("G", 40, 24), box("A", 76, 24), *characters("晚风吹过", 40, 48)]
+        response = self.post_chart(glyphs)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([c["start"] for c in response.json()["added"]], [2.1, 7.8])
+        self.assertNotIn(ESTIMATED_TIMING, response.json()["warnings"])
+
     def test_intro_without_a_grid_stays_untimed_and_lyric_chords_snap(self):
         before = self.save(song(bpm=96, offset=0, beatTimes=[], sections=[]))
         response = self.post_chart(intro_chart())
@@ -325,41 +430,58 @@ class GuitarChordTests(unittest.TestCase):
         self.assertEqual(storage.load(PROJECT_ID).lyrics, [])
         self.assertEqual(storage.load(PROJECT_ID).guitarChords, [])
 
-    def test_missing_local_tool_and_empty_text_layer_fail_in_chinese(self):
+    def test_missing_local_ocr_reports_error_without_writing(self):
         before = self.save(song())
-        with patch("backend.chord_pdf._locate", return_value=(None, None)):
+        outlines = b"".join(b"%d 110 2 8 re f\n" % (50 + i * 4) for i in range(16))
+        with patch("backend.chord_pdf._windows_available", return_value=False), patch("backend.chord_pdf._tesseract", return_value=None):
             response = self.client.post(
                 f"/api/projects/{PROJECT_ID}/chords/import-pdf",
-                files={"file": ("chart.pdf", b"%PDF-1.4\n", "application/pdf")},
+                files={"file": ("chart.pdf", small_pdf(outlines), "application/pdf")},
             )
         self.assertEqual(response.status_code, 503, response.text)
-        detail = response.json()["detail"]
-        self.assertIn("缺少", detail)
-        self.assertIn("pdftoppm", detail)
-        self.assertIn("Tesseract", detail)
-        self.assertIn("不会改写工程", detail)
+        self.assertIn("Tesseract", response.json()["detail"])
         self.assertEqual(storage.load(PROJECT_ID).revision, 1)
         self.assertEqual(protected(storage.load(PROJECT_ID)), before)
 
-        def locate(_env, name):
-            return ("/bin/pdftotext", None) if name == "pdftotext" else (None, None)
+    def test_text_layer_keeps_chord_above_the_lyric_without_running_ocr(self):
+        content = b"BT /F1 12 Tf 20 240 Td (Bm) Tj 0 -20 Td (Moonlight) Tj ET"
+        with patch("backend.chord_pdf._ocr_image", side_effect=AssertionError("native text requires no OCR")):
+            chord, lyric = extract_glyphs(small_pdf(content))
+        self.assertEqual([chord.text, lyric.text], ["Bm", "Moonlight"])
+        self.assertLess(chord.y1, lyric.y0)
+        self.assertAlmostEqual(chord.x0, lyric.x0, delta=1.0)
 
-        def run(_args, **_kwargs):
-            return SimpleNamespace(returncode=0, stdout=b"<doc><page width='10' height='10'></page></doc>", stderr=b"")
+    def test_native_key_and_title_do_not_hide_flattened_chart(self):
+        outline_score = b"".join(b"%d 120 3 8 re f\n" % (40 + i * 5) for i in range(16))
+        pdf = small_pdf(b"BT /F1 12 Tf 20 270 Td (Title in D) Tj ET\n" + outline_score)
+        expected = [box("Am", 45, 70), box("Moonlight", 45, 100)]
+        with patch("backend.chord_pdf._ocr_image", return_value=expected) as ocr:
+            self.assertEqual(extract_glyphs(pdf), expected)
+            ocr.assert_called_once()
 
-        with patch("backend.chord_pdf._locate", side_effect=locate), patch("backend.chord_pdf.subprocess.run", side_effect=run):
-            with self.assertRaises(ChartToolError) as caught:
-                extract_glyphs(b"%PDF-1.4\n% no text layer\n")
-        self.assertIn("缺少", caught.exception.detail)
-        self.assertIn("不会改写工程", caught.exception.detail)
-        with patch.dict(os.environ, {"BASSCHART_TESSERACT": "/missing/tesseract"}, clear=False):
-            self.assertTrue(any("BASSCHART_TESSERACT" in item for item in missing_tools()))
+    def test_text_only_footer_needs_no_ocr(self):
+        with patch("backend.chord_pdf._ocr_image", side_effect=AssertionError("unexpected OCR")):
+            result = extract_glyphs(small_pdf(b"BT /F1 9 Tf 125 8 Td (Page 2) Tj ET"))
+        self.assertEqual([g.text for g in result], ["Page", "2"])
 
-    def test_bbox_and_tsv_keep_coordinates_without_claiming_recognition(self):
-        parsed = parse_bbox_html(
-            '<page width="200" height="100"><word xMin="10.0" yMin="20" xMax="30" yMax="40">G</word></page>'
-        )
-        self.assertEqual((parsed[0].text, parsed[0].x0, parsed[0].y0, parsed[0].x1, parsed[0].y1), ("G", 10, 60, 30, 80))
+    def test_ocr_section_suppresses_fingering_legend_and_gaps_anchor_to_next_character(self):
+        glyphs = [box("G", 30, 10), box("D", 90, 10), *characters("前奏", 30, 44),
+                  box("G", 30, 72), *characters("主歌", 30, 125),
+                  box("Am", 60, 155), box("Bm", 102, 155),
+                  box("天", 40, 180), box("空", 90, 180), box("蓝", 120, 180)]
+        intro, verse = layout_items(glyphs, 4)
+        self.assertEqual([m.symbol for m in intro.bar_chords], ["G"])
+        self.assertEqual([(m.symbol, m.offset) for m in verse.lyric_chords], [("Am", 1), ("Bm", 2)])
+
+    def test_sung_words_after_unheaded_instrumental_keep_an_unknown_section(self):
+        glyphs = [box("间奏", 30, 10), box("G", 30, 40), box("Am", 30, 130),
+                  *characters("天色蓝", 30, 154)]
+        instrumental, lyric = layout_items(glyphs, 4)
+        self.assertEqual(instrumental.section, "间奏")
+        self.assertEqual(lyric.lyric_chords[0].symbol, "Am")
+        self.assertIsNone(lyric.section)
+
+    def test_tesseract_coordinates(self):
         tsv = "level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext\n5\t1\t1\t1\t1\t1\t12\t30\t20\t14\t15\tBm\n"
         word = parse_tesseract_tsv(tsv, 2)[0]
         self.assertEqual((word.text, word.page, word.x0, word.y0, word.x1, word.y1), ("Bm", 2, 12, 30, 32, 44))

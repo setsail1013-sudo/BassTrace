@@ -63,7 +63,15 @@ export function moveLyricWithPush(p: Project, id: string, target: number, widths
   if (!shifts?.size) return p;
   return { ...p, lyrics: p.lyrics.map(l => {
     const delta = shifts!.get(l.id);
-    return delta === undefined ? l : { ...l, start: l.start + delta, end: l.end + delta, source: 'manual', locked: true };
+    if (delta === undefined) return l;
+    const pending = l.id !== id && !!l.timePending;
+    const start = l.start + delta;
+    // Old untimed PDF lines may be 0..0. Once placed manually they need
+    // a non-empty span in order to receive timed chord events.
+    const end = l.timePending && !pending && l.end <= l.start
+      ? Math.min(p.duration,advanceBeats(p,start,Math.max(.25,width(index))))
+      : l.end + delta;
+    return { ...l, start, end, source: 'manual', locked: !pending, timePending: pending };
   }) };
 }
 

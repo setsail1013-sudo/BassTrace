@@ -162,7 +162,15 @@ class FasterWhisperLyrics:
         with _MODEL_LOCK:
             if cache_key not in _MODELS:
                 whisper = importlib.import_module("faster_whisper")
-                _MODELS[cache_key] = whisper.WhisperModel(model, device=device, compute_type=compute, download_root=cache_root)
+                # A complete local snapshot works even when the model registry is offline.
+                repo = Path(cache_root) / ("models--Systran--faster-whisper-" + model)
+                ref = repo / "refs" / "main"
+                revision = ref.read_text(encoding="ascii").strip() if ref.is_file() else ""
+                local = repo / "snapshots" / revision
+                ready = len(revision) == 40 and all(c in "0123456789abcdef" for c in revision) and all(
+                    (local / name).is_file() for name in ("model.bin", "config.json", "tokenizer.json", "vocabulary.txt"))
+                _MODELS[cache_key] = whisper.WhisperModel(str(local) if ready else model, device=device,
+                                                         compute_type=compute, download_root=cache_root)
             engine = _MODELS[cache_key]
         with sf.SoundFile(vocals) as source:
             rate = source.samplerate
@@ -262,6 +270,12 @@ def lyric_source_lines(original: str) -> list[str]:
     return [item[2] for item in sorted(timed)] if has_timestamps else plain
 
 
+def fixed_lyric_time(line: Lyric) -> bool:
+    # Legacy PDF imports locked the printed text even when there was no
+    # timing to lock. Do not mistake an empty pending span for a manual cue.
+    return line.locked and not (line.timePending and line.start == line.end)
+
+
 def align_text(original: str, segments: list[DetectedSegment], existing: list[Lyric] | None = None,
                *, target_id: str | None = None) -> list[AlignmentLine]:
     """Return monotonic phrase candidates; unmatched/ambiguous lines stay pending."""
@@ -278,7 +292,7 @@ def align_text(original: str, segments: list[DetectedSegment], existing: list[Ly
     for block in SequenceMatcher(None, source_text, detected_text, autojunk=False).get_matching_blocks():
         matched.update((block.a + index, block.b + index) for index in range(block.size))
     by_text = defaultdict(deque)
-    for lyric in sorted(existing or [], key=lambda item: item.start):
+    for lyric in sorted(existing or [], key=lambda item: (item.order is None, item.order or 0, item.start)):
         by_text[lyric.text.strip()].append(lyric)
     lines, offset = [], 0
     for index, (text, canonical) in enumerate(zip(raw_lines, normalized)):
@@ -305,7 +319,7 @@ def align_text(original: str, segments: list[DetectedSegment], existing: list[Ly
         ambiguous = bool(canonical) and detected_text.count(canonical) > source_text.count(canonical)
         reliable = (coverage >= .85 and confidence >= .60 and beginning is not None and finish is not None
                     and finish > beginning and not ambiguous)
-        status = "manual" if linked and linked.locked and reliable else "matched" if reliable else "pending"
+        status = "manual" if linked and fixed_lyric_time(linked) and reliable else "matched" if reliable else "pending"
         lines.append(AlignmentLine(id=f"alignment-{linked.id if linked else index}", lyricId=linked.id if linked else None,
                                    text=text, detectedText=candidate_text, start=beginning if reliable else None,
                                    end=finish if reliable else None, status=status, confidence=round(confidence, 4),
@@ -318,7 +332,7 @@ def apply_alignment(project: Project, lines: list[AlignmentLine]) -> None:
     by_id = {lyric.id: lyric for lyric in project.lyrics}
     for line in lines:
         existing = by_id.get(line.lyricId or "")
-        if existing and existing.locked:
+        if existing and fixed_lyric_time(existing):
             if line.start is not None and line.end is not None:
                 line.status = "manual"
             continue
@@ -334,6 +348,7 @@ def apply_alignment(project: Project, lines: list[AlignmentLine]) -> None:
                 line.status, line.start, line.end = "pending", None, None
                 continue
             existing.start, existing.end = beginning, finish
+            existing.timePending = False
         else:
             lyric_id = f"aligned-{line.id}"
             if lyric_id in by_id:

@@ -1,12 +1,12 @@
 /** Shared musical timeline and portable project utilities. */
 export type Source = 'demo' | 'manual' | 'analysis';
 export interface Section { id: string; name: string; startBar: number; endBar: number; color: string }
-export interface Chord { id: string; bar: number; beat: number; label: string; source: Source; confidence: number; locked: boolean; start?: number; end?: number }
+export interface Chord { id: string; bar: number; beat: number; label: string; source: Source; confidence: number; locked: boolean; pickupTime?:number|null; start?: number; end?: number }
 export interface BassEvent { id: string; start: number; end: number; pitchClass: number; source: Source; confidence: number; locked: boolean }
 export type FillConnectionKind = 'slideUp' | 'slideDown' | 'hammer' | 'pull' | 'tie';
 export interface FillNotation { cut?: boolean; dead?: boolean; accent?: boolean; connection?: { kind: FillConnectionKind; targetNoteId: string } | null }
 export interface ScoreStyle { lyricFontSize: number; lyricPrintSize: number; colors: { lyrics: string; top: string; fill: string; mark: string }; printColor: boolean; printOrientation?: 'portrait' | 'landscape'; printPreset?: 'large' | 'custom'; topPrintSize?: number; fillPrintSize?: number; printBarsPerRow?: 2 | 4 }
-export interface Lyric { id: string; text: string; start: number; end: number; source: Source; locked: boolean; order?: number | null }
+export interface Lyric { timePending?: boolean; chartSection?: string | null; id: string; text: string; start: number; end: number; source: Source; locked: boolean; order?: number | null }
 /** `candidate` is the unreviewed import. It is never an accepted alignment. */
 export type GuitarChordStatus = 'candidate' | 'confirmed' | 'manual';
 export type GuitarChordSource = 'pdf' | 'manual';
@@ -16,6 +16,7 @@ export type GuitarChordSource = 'pdf' | 'manual';
  * code points, matching Python `len(text)`, not the UTF-16 caret used by lyric anchors.
  */
 export interface GuitarChord {
+  afterLyric?: string | null; printOrder?: number | null;
   id: string;
   symbol: string;
   section: string | null;
@@ -40,6 +41,8 @@ export interface Stem { id: string; name: string; url: string; available: boolea
 export interface AlignmentLine { id: string; lyricId?: string; text: string; detectedText: string; start: number | null; end: number | null; status: 'matched' | 'pending' | 'manual'; confidence: number; diff: Array<{kind:'equal'|'replace'|'insert'|'delete';original:string;detected:string}> }
 export interface LyricAlignment { state:'idle'|'running'|'complete'|'error'; stage:string; progress:number; detectedSegments:Array<{id:string;text:string;start:number;end:number;confidence:number;words:Array<{text:string;start:number;end:number;confidence:number}>}>; lines:AlignmentLine[]; warnings:string[]; error:string|null; jobId?:string|null }
 export interface Project {
+  chartReviewLyrics?:string[];
+  finalSheet?: import("./final-sheet").FinalSheet | null;
   keyAnalysis?:KeyAnalysis|null; harmonyAnalysis?:FeatureTask; backingAnalysis?:FeatureTask;
   audioSource?:'original'|'uploaded_bass'; lyricAnchors?:LyricAnchor[];
   performanceNotes?: import("./performance-notes").PerformanceNotes;
@@ -106,6 +109,14 @@ export function timeToPosition(p: Project, time: number): Position {
   const barIndex = Math.floor((index + 1e-9) / size);
   return { bar: barIndex + 1, beat: Math.max(1, index - barIndex * size + 1) };
 }
+export function chordTime(p:Project,c:Chord):number {
+  const at=positionToTime(p,c.bar,c.beat);
+  return c.bar===1 && c.beat===1 && c.pickupTime!=null && c.pickupTime<at ? c.pickupTime : at;
+}
+export function positionChord(p:Project,c:Chord,time:number):Chord {
+  const at=timeToPosition(p,time);
+  return {...c,bar:Math.max(1,at.bar),beat:at.bar<1?1:at.beat,pickupTime:at.bar<1?time:null,start:time};
+}
 export function barCount(p: Project): number {
   return Math.max(1, Math.ceil((timeToIndex(p, Math.max(0, p.duration)) - 1e-9) / beatsPerBar(p)));
 }
@@ -136,7 +147,7 @@ export function isBassRootCandidate(chord: Chord): boolean {
 /** Display harmonic changes without rewriting analysis or user-confirmed event data. */
 export function displayChords(input: Pick<Project, 'chords'> | readonly Chord[]): Chord[] {
   const chords = 'chords' in input ? input.chords : input;
-  const ordered = chords.map((chord, order) => ({ chord, order })).sort((a, b) => a.chord.bar - b.chord.bar || a.chord.beat - b.chord.beat || a.order - b.order);
+  const ordered = chords.map((chord, order) => ({ chord, order })).sort((a, b) => a.chord.bar - b.chord.bar || a.chord.beat - b.chord.beat || (a.chord.pickupTime??Infinity)-(b.chord.pickupTime??Infinity) || a.order - b.order);
   const result: Chord[] = [];
   let previous: string | undefined;
   for (const { chord } of ordered) {
@@ -152,7 +163,7 @@ export function chordAt(p: Project, time: number): Chord | undefined {
   let selected: Chord | undefined, selectedTime = -Infinity;
   for (const chord of p.chords) {
     if (isBassRootCandidate(chord)) continue;
-    const at = positionToTime(p, chord.bar, chord.beat);
+    const at = chordTime(p,chord);
     if (at <= time + 1e-9 && at >= selectedTime) { selected = chord; selectedTime = at; }
   }
   return selected;
@@ -275,7 +286,7 @@ export function transposeProject(p: Project, steps: number): Project {
     return copy;
   });
   // Revision is the server's persisted version, not a client edit counter.
-  return { ...p, key, chords: p.chords.map(chord => ({ ...chord, label: shiftedChord(chord.label, amount, flats) })), bassEvents: p.bassEvents?.map(event => ({ ...event, pitchClass: mod(event.pitchClass + amount) })), guitarChords: p.guitarChords?.map(chord => ({ ...chord, symbol: shiftedChord(chord.symbol, amount, flats) })), notes: assignTab(notes), updatedAt: new Date().toISOString() };
+  return { ...p, key, finalSheet: p.finalSheet && {...p.finalSheet, analysisChords: p.finalSheet.analysisChords?.map(c=>({...c,label:shiftedChord(c.label,amount,flats)})), marks: p.finalSheet.marks.map(mark=>({...mark,symbol:shiftedChord(mark.symbol,amount,flats)}))}, chords: p.chords.map(chord => ({ ...chord, label: shiftedChord(chord.label, amount, flats) })), bassEvents: p.bassEvents?.map(event => ({ ...event, pitchClass: mod(event.pitchClass + amount) })), guitarChords: p.guitarChords?.map(chord => ({ ...chord, symbol: shiftedChord(chord.symbol, amount, flats) })), notes: assignTab(notes), updatedAt: new Date().toISOString() };
 }
 
 export function parseLrc(text: string, duration: number): Lyric[] {

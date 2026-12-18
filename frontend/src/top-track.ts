@@ -1,4 +1,4 @@
-import { barCount, beatsPerBar, copySectionChords, displayChords, positionToTime, romanChord, timeToPosition, type BassEvent, type Chord, type Project, type Section } from './music';
+import { chordTime, barCount, beatsPerBar, copySectionChords, displayChords, positionToTime, romanChord, timeToPosition, type BassEvent, type Chord, type Project, type Section } from './music';
 import { numberPitch } from './notation';
 
 export function bassName(p: Pick<Project, 'key'>, pitch: number): string {
@@ -13,7 +13,7 @@ export function topEvents(p: Project): Chord[] {
     return { ...event, bar: Math.max(1, at.bar), beat: at.bar < 1 ? 1 : at.beat, label: bassName(p, event.pitchClass) };
   });
 }
-export function topEventTime(p: Project, event: Chord): number { return p.topTrack === 'bass' ? event.start ?? 0 : positionToTime(p, event.bar, event.beat); }
+export function topEventTime(p: Project, event: Chord): number { return p.topTrack === 'bass' ? event.start ?? 0 : chordTime(p,event); }
 export function topEventLabel(p: Project, event: Chord, degree = false): string {
   if (!degree) return event.label;
   const bass = p.topTrack === 'bass' ? p.bassEvents?.find(b => b.id === event.id) : undefined;

@@ -60,6 +60,97 @@ class LyricTests(unittest.TestCase):
         submitted = executor.submit.call_args.args
         return response.json(), submitted
 
+    def test_import_during_separation_queues_latest_lyrics_and_preserves_unmatched_txt(self):
+        project = self.with_vocals()
+        project.analysis.state = "running"
+        storage.save(project)
+        document = "城市的灯亮起\n尚未听清的词"
+        tokens = [{"id": str(i), "text": line, "start": i, "end": i+1} for i, line in enumerate(document.splitlines())]
+        route = f"/api/projects/{PROJECT_ID}/lyrics/import"
+        with patch.object(main.EXECUTOR, "submit") as jobs:
+            response = self.client.post(route, json={"lyrics": tokens, "originalText": document, "format":"txt"})
+        self.assertEqual(response.status_code, 200, response.text)
+        jobs.assert_called_once()
+        worker, *args = jobs.call_args.args
+        self.assertEqual(worker, main.align_imported_lyrics)
+        self.assertTrue(all(l["timePending"] and not l["locked"] for l in response.json()["lyrics"]))
+        # The grid can move an unresolved line while pushing its neighbour.
+        # A save must keep that follower eligible for the queued alignment.
+        edited = response.json()
+        edited["lyrics"][1].update(start=2, end=3)
+        pushed = self.client.put(f"/api/projects/{PROJECT_ID}", json=edited)
+        self.assertEqual(pushed.status_code, 200)
+        self.assertFalse(pushed.json()["lyrics"][1]["locked"])
+        self.assertTrue(pushed.json()["lyrics"][1]["timePending"])
+        with patch.object(adapters.DEFAULT.lyrics, "transcribe", return_value=[detected("城市的灯亮起", 5, 8)]):
+            worker(*args)
+        result = storage.load(PROJECT_ID)
+        by_id = {l.id:l for l in result.lyrics}
+        self.assertEqual(result.lyricAlignment.state, "complete")
+        self.assertEqual((by_id["0"].start, by_id["0"].end, by_id["0"].timePending), (5,8,False))
+        self.assertEqual((by_id["1"].start, by_id["1"].end, by_id["1"].timePending), (2,3,True))
+
+    def test_import_lrc_reuses_whole_recording_and_never_moves_line_time(self):
+        project = self.with_vocals()
+        project.analysis.state = project.harmonyAnalysis.state = "complete"
+        project.lyricAlignment = LyricAlignment(state="complete", fullRecording=True,
+                                                detectedSegments=[detected("城市的灯慢慢亮起", 5, 8)])
+        storage.save(project)
+        line = {"id":"other-id","text":project.lyrics[0].text,"start":2,"end":7}
+        with patch.object(main.EXECUTOR, "submit") as jobs:
+            response = self.client.post(f"/api/projects/{PROJECT_ID}/lyrics/import", json={
+                "lyrics":[line], "originalText":"[00:02.00]"+line["text"], "format":"lrc"})
+        self.assertEqual(response.status_code, 200)
+        jobs.assert_called_once()
+        worker, *args = jobs.call_args.args
+        with patch.object(adapters.DEFAULT.lyrics, "transcribe", side_effect=AssertionError("must reuse words")):
+            worker(*args)
+        result = storage.load(PROJECT_ID)
+        self.assertEqual(result.lyricAlignment.state, "complete")
+        self.assertEqual((result.lyrics[0].id,result.lyrics[0].start,result.lyrics[0].end),
+                         (project.lyrics[0].id,2,7))
+        self.assertTrue(result.lyrics[0].locked)
+        self.assertFalse(result.lyrics[0].timePending)
+
+    def test_reanalysis_can_fill_locked_zero_length_legacy_pdf_placeholders(self):
+        # Old PDF imports locked both the words and their empty placeholder.
+        # A real manual timestamp on the next line must stay locked.
+        project = self.with_vocals(
+            lyricsOriginal="看着天边\n等一场雨",
+            lyrics=[Lyric(id="pdf", text="看着天边", start=0, end=0, timePending=True, locked=True),
+                    Lyric(id="timed", text="等一场雨", start=9, end=12, locked=True)],
+            lyricAlignment=LyricAlignment(state="complete", fullRecording=True,
+                                          detectedSegments=[detected("看着天边", 4, 7), detected("等一场雨", 10, 11)]))
+        with patch.object(main.EXECUTOR, "submit") as jobs:
+            response = self.client.post(f"/api/projects/{project.id}/analyze", json={})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([task.args[0] for task in jobs.call_args_list],
+                         [main.run_analysis, main.align_imported_lyrics])
+        worker, *args = jobs.call_args.args
+        with patch.object(adapters.DEFAULT.lyrics, "transcribe", side_effect=AssertionError("must reuse words")):
+            worker(*args)
+        result = storage.load(project.id)
+        self.assertEqual([(line.id, line.start, line.end, line.timePending) for line in result.lyrics],
+                         [("pdf", 4, 7, False), ("timed", 9, 12, False)])
+
+    def test_replace_queued_lyrics_does_not_repeat_audio_or_apply_superseded_results(self):
+        project = self.with_vocals(lyrics=[], lyricsOriginal="")
+        route = f"/api/projects/{project.id}/lyrics/import"
+        with patch.object(main.EXECUTOR, "submit") as jobs:
+            for text in ["旧的歌词", "另一首歌"]:
+                response = self.client.post(route, json={"format": "txt", "originalText": text,
+                    "lyrics": [{"id": "line", "text": text, "start": 0, "end": 1}]})
+                self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([task.args[0] for task in jobs.call_args_list],
+                         [main.run_analysis, main.align_imported_lyrics, main.align_imported_lyrics])
+        with patch.object(adapters.DEFAULT.lyrics, "transcribe", return_value=[detected("另一首歌", 3, 5)]) as asr:
+            for task in jobs.call_args_list[1:]:
+                worker, *args = task.args
+                worker(*args)
+            asr.assert_called_once()
+        result = storage.load(project.id)
+        self.assertEqual([(line.text, line.start, line.end) for line in result.lyrics], [("另一首歌", 3, 5)])
+
     def test_note_notation_is_optional_and_never_replaces_recorded_seconds(self):
         old = Note(id="old", midi=40, start=0, duration=.37)
         self.assertIsNone(old.notation)

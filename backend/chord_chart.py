@@ -12,9 +12,12 @@ import re
 import statistics
 import unicodedata
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from uuid import uuid4
 
-from .models import GuitarChord, Project, normalize_chord_symbol, valid_chord_symbol
+import numpy as np
+
+from .models import GuitarChord, Lyric, Project, normalize_chord_symbol, valid_chord_symbol
 from .timeline import beat_to_time, time_to_beat
 
 IMPORT_NOTE = "这些和弦来自本地版面提取，尚未经过人工核对，不能视为已验收的识别准确率。"
@@ -26,7 +29,8 @@ NO_LYRIC_CONFIRM = "这份和弦谱没有可对齐的歌词，无法确认是否
 UNTIMED_GRID = "前奏、间奏等没有歌词的和弦未写入时间：工程没有可用的节拍网格，请人工指定。"
 UNTIMED_POSITION = "部分没有歌词的和弦无法确定小节位置，未写入时间。"
 REPEAT_WARNING = "和弦谱中重复印刷的段落已忽略，没有重复写入。"
-PARTIAL_WARNING = "有部分带和弦的歌词没能与工程歌词逐字对齐，这些行的和弦没有写入。"
+PARTIAL_WARNING = "有些换和弦处的歌词与工程正文不同，已跳过无法确认的字词位置。"
+ESTIMATED_TIMING = "字词位置来自参考谱。缺少逐字时间的位置按现有歌词片段估算试听时间，可在试听后校准。"
 COLLISION_WARNING = "已保留人工确认或手改的和弦，相同位置的新候选没有覆盖它们。"
 
 _SECTIONS = (
@@ -117,14 +121,23 @@ class _Item:
 
 @dataclass
 class _LyricRef:
-    lyric: object
+    lyric: Lyric
     norm: str
+    offsets: list[int]
+
+
+@dataclass
+class _LineMatch:
+    # PDF text offset -> saved lyric and its original (pre-normalization) offset.
+    positions: dict[int, tuple[Lyric, int]]
+    matched_chars: int
 
 
 @dataclass
 class ImportDraft:
     chords: list[GuitarChord]
     warnings: list[str]
+    review_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -180,7 +193,54 @@ def glyphs_to_candidates(glyphs: list[Glyph], project: Project, *, grid: bool) -
     beats = int(project.meter.split("/")[0])
     items = layout_items(glyphs, beats)
     matched, repeats, warnings = match_lyrics(items, project)
-    return ImportDraft(place_chords(items, matched, repeats, project, grid=grid, warnings=warnings), warnings)
+    chords = place_chords(items, matched, repeats, project, grid=grid, warnings=warnings)
+    review_ids = copy_repeated_lines(project, matched, chords)
+    if not chords:
+        raise ChartError(CANNOT_MATCH)
+    return ImportDraft(chords, warnings, review_ids)
+
+
+def copy_repeated_lines(project, matched, chords):
+    """Reuse exact text only when the entire source occurrence was matched."""
+    coverage = {}
+    for match in matched.values():
+        for line, offset in match.positions.values():
+            coverage.setdefault(line.id, set()).add(offset)
+    by_line = {}
+    for chord in chords:
+        if chord.lyricId:
+            by_line.setdefault(chord.lyricId, []).append(chord)
+    templates = {}
+    lines = _project_lines(project)
+    for row in lines:
+        if set(row.offsets) <= coverage.get(row.lyric.id, set()):
+            events = by_line.get(row.lyric.id, [])
+            mapped = {offset: i for i, offset in enumerate(row.offsets)}
+            pattern = tuple(sorted((mapped[c.charOffset], c.symbol) for c in events if c.charOffset in mapped))
+            templates.setdefault(row.norm, {})[pattern] = events[0].section if events else None
+    timing = lyric_word_starts(project)
+    review_ids = []
+    for row in lines:
+        if row.lyric.id in by_line:
+            if not set(row.offsets) <= coverage.get(row.lyric.id, set()):
+                review_ids.append(row.lyric.id)
+            continue
+        if set(row.offsets) <= coverage.get(row.lyric.id, set()):
+            continue  # This occurrence was printed explicitly without chord changes.
+        variants = templates.get(row.norm, {})
+        if len(variants) != 1:
+            if variants or not set(row.offsets) <= coverage.get(row.lyric.id, set()):
+                review_ids.append(row.lyric.id)
+            continue
+        pattern, section = next(iter(variants.items()))
+        for index, (pos, symbol) in enumerate(pattern):
+            offset = row.offsets[pos]
+            end_offset = row.offsets[pattern[index + 1][0]] if index + 1 < len(pattern) else len(row.lyric.text)
+            chords.append(_candidate(symbol, section, lyric_id=row.lyric.id, offset=offset,
+                                     start=None if row.lyric.timePending else lyric_position_time(row.lyric, offset, timing),
+                                     end=None if row.lyric.timePending else lyric_position_time(row.lyric, end_offset, timing)))
+
+    return review_ids
 
 
 def merge_guitar_chords(existing: list[GuitarChord], candidates: list[GuitarChord], project: Project) -> MergeResult:
@@ -258,32 +318,35 @@ def _split_columns(glyphs: list[Glyph]) -> list[list[Glyph]]:
     width = right_edge - left_edge
     if width <= 1:
         return [glyphs]
-    bins = 48
-    occupancy = [0] * bins
-    for glyph in glyphs:
-        start = int((glyph.x0 - left_edge) / width * (bins - 1))
-        end = int((max(glyph.x1, glyph.x0) - left_edge) / width * (bins - 1))
-        for index in range(max(0, start), min(bins, end + 1)):
-            occupancy[index] += 1
-    best: tuple[int, int] | None = None
-    index = 0
-    while index < bins:
-        if occupancy[index] != 0:
-            index += 1
-            continue
-        end = index
-        while end < bins and occupancy[end] == 0:
-            end += 1
-        midpoint = (index + end - 1) / 2 / bins
-        if end - index >= 2 and 0.28 <= midpoint <= 0.72 and (best is None or end - index > best[1] - best[0]):
-            best = (index, end)
-        index = end
-    if best is None:
+    # Look for an actual empty strip. Histogram bins can straddle a narrow
+    # column gutter and falsely join two different verses into the same line.
+    end = left_edge
+    gaps = []
+    char_widths = [(g.x1 - g.x0) / max(1, len(g.text)) for g in glyphs if g.x1 > g.x0]
+    min_gutter = max(width * .032, 2 * statistics.median(char_widths)) if char_widths else width
+    for glyph in sorted(glyphs, key=lambda g: g.x0):
+        gap = glyph.x0 - end
+        midpoint = (end + glyph.x0) / 2
+        if gap >= min_gutter and .28 <= (midpoint - left_edge) / width <= .72:
+            gaps.append((gap, midpoint))
+        end = max(end, glyph.x1)
+    if not gaps:
         return [glyphs]
-    gap_x = left_edge + ((best[0] + best[1]) / 2) / bins * width
+    gap_x = max(gaps)[1]
     left = [glyph for glyph in glyphs if (glyph.x0 + glyph.x1) / 2 < gap_x]
     right = [glyph for glyph in glyphs if (glyph.x0 + glyph.x1) / 2 >= gap_x]
-    if len(left) < 2 or len(right) < 2:
+    # A single lead-in and a long space before the first sung word aren't columns.
+    def text_rows(side: list[Glyph]) -> int:
+        rows = sorted(((g.y0 + g.y1) / 2, max(1, g.y1 - g.y0)) for g in side
+                      if any(_cjk(c) for c in g.text) or re.search(r"[A-Za-z]{3}", g.text))
+        count, previous = 0, -float("inf")
+        for y, height in rows:
+            if y - previous > height:
+                count += 1
+                previous = y
+        return count
+
+    if min(text_rows(left), text_rows(right)) < 2:
         return [glyphs]
     return [left, right]
 
@@ -305,9 +368,14 @@ def _group_lines(glyphs: list[Glyph]) -> tuple[list[_Line], float]:
     lines = []
     for tokens in grouped:
         tokens.sort(key=lambda glyph: glyph.x0)
-        classified = [_classify(glyph) for glyph in tokens if _classify(glyph).kind != "noise"]
+        classified = [token for glyph in tokens if (token := _classify(glyph)).kind != "noise"]
         if not classified:
             continue
+        # Chinese OCR commonly returns one bounding box per character, including section labels.
+        label = section_name("".join(t.text for t in classified))
+        if label:
+            classified = [_Token(label, min(t.x0 for t in classified), min(t.y0 for t in classified),
+                                 max(t.x1 for t in classified), max(t.y1 for t in classified), "section")]
         lines.append(_Line(
             classified,
             min(token.y0 for token in classified),
@@ -340,12 +408,16 @@ def _classify(glyph: Glyph) -> _Token:
 
 def _cjk(char: str) -> bool:
     code = ord(char)
-    return 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF
+    return 0x3040 <= code <= 0x30FF or 0x3400 <= code <= 0x9FFF or 0xF900 <= code <= 0xFAFF
+
+
+def _western_word(token: _Token) -> bool:
+    return bool(re.fullmatch(r"[A-Za-zÀ-ž]+(?:['’][A-Za-zÀ-ž]+)*", token.text))
 
 
 def _line_role(tokens: list[_Token]) -> str:
     kinds = {token.kind for token in tokens}
-    if "lyric" in kinds:
+    if "lyric" in kinds or any(t.kind == "other" and len(t.text) > 1 and _western_word(t) for t in tokens):
         return "lyric"
     if "chord" in kinds or "bar" in kinds:
         return "chord"
@@ -374,6 +446,12 @@ def _read_lines(lines: list[_Line], typical: float, section: str | None, beats_p
                 items.append(_Item("instrumental", label, bar_chords=bars))
         pending = None
 
+    # A fingering diagram printed before the explicit intro contains chord labels
+    # and open-string names, but has no place on the song timeline.
+    intro = next((i for i, line in enumerate(lines) if line.role == "section"
+                  and _line_section(line.tokens) in _OPENING_SECTIONS), None)
+    if intro is not None and not any(line.role == "section" for line in lines[:intro]):
+        lines = lines[intro:]
     for line in lines:
         label = _line_section(line.tokens)
         if line.role == "section":
@@ -390,6 +468,11 @@ def _read_lines(lines: list[_Line], typical: float, section: str | None, beats_p
         if label:
             section = label
         if line.role == "lyric":
+            # If OCR misses the next heading, an instrumental passage must not
+            # label all subsequent sung words as part of the intro/interlude.
+            if (not label and items and items[-1].kind == "instrumental"
+                    and items[-1].section == section and section in {"前奏", "间奏", "独奏"}):
+                section = None
             if pending is not None and _above(pending, line, typical):
                 flush(pending, line)
             else:
@@ -415,14 +498,14 @@ def _above(chord_line: _Line, lyric_line: _Line, typical: float) -> bool:
     if not -typical * 0.45 <= gap <= max(typical * 2.4, 8):
         return False
     overlap = min(chord_line.x1, lyric_line.x1) - max(chord_line.x0, lyric_line.x0)
-    return overlap > 0
+    return overlap >= -typical * 1.5
 
 
 def _lyric_marks(lyric_line: _Line, chord_line: _Line | None) -> tuple[str, list[_LyricMark]]:
     boxes: list[tuple[float, float]] = []
     pieces: list[str] = []
     for token in lyric_line.tokens:
-        if token.kind != "lyric":
+        if token.kind != "lyric" and not _western_word(token):
             continue
         text = token.text.strip()
         if not text:
@@ -454,6 +537,13 @@ def _offset_at(center: float, boxes: list[tuple[float, float]]) -> int:
     for index, (left, right) in enumerate(boxes):
         if left - 0.51 <= center <= right + 0.51:
             return index
+    # Chords over lead-in underscores mark the upcoming lyric. Blank space is
+    # not a sung character; don't bind a chord in a wide gap to the preceding word.
+    typical = statistics.median(right - left for left, right in boxes)
+    for i in range(1, len(boxes)):
+        previous, following = boxes[i - 1][1], boxes[i][0]
+        if previous < center < following and following - previous >= typical * .7:
+            return i
     centers = [((left + right) / 2, index) for index, (left, right) in enumerate(boxes)]
     return min(centers, key=lambda item: abs(item[0] - center))[1]
 
@@ -516,7 +606,62 @@ def _coalesce(items: list[_Item]) -> list[_Item]:
     return [item for item in merged if item.kind == "lyric" or item.bar_chords]
 
 
-def match_lyrics(items: list[_Item], project: Project) -> tuple[dict[int, object], set[int], list[str]]:
+def _aligned_characters(source: str, target: str) -> dict[int, int]:
+    """Align the two documents in order, independently of printed and saved line breaks."""
+    if max(len(source), len(target)) > 60000:
+        raise ChartError("歌词篇幅过长，请按段落导入参考谱。")
+    if len(source) * len(target) > 4_000_000:
+        # Keep memory bounded for unusually long charts. Only contiguous exact
+        # matches can become anchors, including when this fast path is used.
+        blocks = SequenceMatcher(None, source, target).get_matching_blocks()
+        return {block.a + k: block.b + k for block in blocks if block.size >= 2 for k in range(block.size)}
+
+    # Longest common subsequence of both songs. A greedy search would jump to
+    # the second verse when even one phrase of the first verse is missing.
+    scores = np.zeros((len(source) + 1, len(target) + 1), dtype=np.uint16)
+    target_chars = np.array(list(target))
+    for i in range(len(source) - 1, -1, -1):
+        below = scores[i + 1]
+        best = np.where(target_chars == source[i], below[1:] + 1, below[:-1])
+        scores[i, :-1] = np.maximum.accumulate(best[::-1])[::-1]
+    pairs = {}
+    i = j = 0
+    while i < len(source) and j < len(target):
+        if source[i] == target[j]:
+            pairs[i] = j
+            i += 1
+            j += 1
+        elif scores[i + 1, j] >= scores[i, j + 1]:
+            i += 1
+        else:
+            j += 1
+    # Isolated common characters are weak evidence in a different verse.
+    return {i: j for i, j in pairs.items()
+            if pairs.get(i - 1, -2) == j - 1 or pairs.get(i + 1) == j + 1}
+
+
+def _supported_positions(indexes: list[tuple[int, int]], line_length: int) -> list[tuple[int, int]]:
+    if len(indexes) < min(3, line_length):
+        return []
+    span = indexes[-1][1] - indexes[0][1] + 1
+    if len(indexes) >= line_length * .5 and len(indexes) >= span * .55:
+        return indexes
+    # A printed row may contain a missing lyric followed by an intact phrase.
+    # Keep only contiguous runs supported on both sides of this sparse row.
+    intact = []
+    start = 0
+    for end in range(1, len(indexes) + 1):
+        if end < len(indexes):
+            i, j = indexes[end - 1]
+            if indexes[end] == (i + 1, j + 1):
+                continue
+        if end - start >= 4:
+            intact.extend(indexes[start:end])
+        start = end
+    return intact
+
+
+def match_lyrics(items: list[_Item], project: Project) -> tuple[dict[int, _LineMatch], set[int], list[str]]:
     lines = _project_lines(project)
     if not lines:
         raise ChartError(NO_LYRICS)
@@ -528,38 +673,38 @@ def match_lyrics(items: list[_Item], project: Project) -> tuple[dict[int, object
     if not pdf_lyrics:
         raise ChartError(NO_LYRIC_CONFIRM)
 
-    matched: dict[int, _LyricRef] = {}
-    seen_norms: set[str] = set()
-    repeats: set[int] = set()
+    source = "".join(item.norm for item in pdf_lyrics)
+    target = "".join(line.norm for line in lines)
+    aligned = _aligned_characters(source, target)
+    target_positions = [(line.lyric, offset) for line in lines for offset in line.offsets]
+    matched: dict[int, _LineMatch] = {}
     cursor = 0
     for item in pdf_lyrics:
-        found = None
-        for index in range(cursor, len(lines)):
-            if lines[index].norm == item.norm:
-                found = index
-                break
-        if found is not None:
-            matched[id(item)] = lines[found]
-            seen_norms.add(item.norm)
-            cursor = found + 1
-        elif item.norm in seen_norms:
-            repeats.add(id(item))
+        _, offsets = normalize_with_map(item.text)
+        indexes = _supported_positions([(i, aligned[cursor + i]) for i in range(len(offsets)) if cursor + i in aligned],
+                                       len(item.norm))
+        cursor += len(item.norm)
+        if indexes:
+            positions = {offsets[i]: target_positions[j] for i, j in indexes}
+            matched[id(item)] = _LineMatch(positions, len(indexes))
 
-    strong = [item.norm for item in pdf_lyrics if id(item) in matched and len(item.norm) >= 2]
+    matched_texts = {item.norm for item in pdf_lyrics if id(item) in matched}
+    repeats = {id(item) for item in pdf_lyrics if id(item) not in matched and item.norm in matched_texts}
     counted = [item for item in pdf_lyrics if id(item) not in repeats and (item.lyric_chords or id(item) in matched)]
     pdf_chars = sum(len(item.norm) for item in counted)
-    matched_chars = sum(len(item.norm) for item in counted if id(item) in matched)
+    matched_chars = sum(matched[id(item)].matched_chars for item in counted if id(item) in matched)
     coverage = matched_chars / pdf_chars if pdf_chars else 0
     overlap = _overlap([item.norm for item in pdf_lyrics], [line.norm for line in lines])
     bad = [item for item in chord_lines if id(item) not in matched and id(item) not in repeats]
-    if sum(len(text) for text in strong) < 4 or (coverage < 0.6 and overlap < 0.5):
+    if matched_chars < 4 or coverage < 0.35 or (coverage < 0.6 and overlap < 0.5):
         raise ChartError(WRONG_SONG if overlap < 0.35 else CANNOT_MATCH)
     if chord_lines and len(bad) / len(chord_lines) > 0.4:
         raise ChartError(CANNOT_MATCH)
     if not chord_lines and overlap < 0.5:
         raise ChartError(WRONG_SONG if overlap < 0.35 else CANNOT_MATCH)
     warnings = []
-    if bad:
+    if bad or any(any(mark.offset not in matched[id(item)].positions for mark in item.lyric_chords)
+                  for item in chord_lines if id(item) in matched):
         warnings.append(PARTIAL_WARNING)
     return matched, repeats, warnings
 
@@ -571,9 +716,9 @@ def _project_lines(project: Project) -> list[_LyricRef]:
     )
     result = []
     for _index, lyric in ordered:
-        norm, _indexes = normalize_with_map(lyric.text)
+        norm, offsets = normalize_with_map(lyric.text)
         if norm:
-            result.append(_LyricRef(lyric, norm))
+            result.append(_LyricRef(lyric, norm, offsets))
     return result
 
 
@@ -590,23 +735,28 @@ def _overlap(pdf_lines: list[str], project_lines: list[str]) -> float:
 
 def place_chords(items, matched, repeats, project: Project, *, grid: bool, warnings: list[str]) -> list[GuitarChord]:
     drafts: list[GuitarChord] = []
+    word_starts = lyric_word_starts(project)
     cursor: int | None = None
     seen_runs: list[tuple] = []
     repeated = False
     missing_grid = False
     missing_position = False
     opening = True
+    after_lyric = None
+    run_boundaries = []
     for item in items:
         if item.kind == "lyric":
             opening = False
-            lyric_ref = matched.get(id(item))
-            if lyric_ref is None:
+            line_match = matched.get(id(item))
+            if line_match is None:
                 if id(item) in repeats and item.lyric_chords:
                     repeated = True
                 continue
-            drafts.extend(_from_lyric(item, lyric_ref.lyric, project))
+            after_lyric = line_match.positions[max(line_match.positions)][0].id
+            drafts.extend(_from_lyric(item, line_match, project, word_starts, warnings))
             if grid:
-                bar, beat = time_to_beat(project, min(lyric_ref.lyric.end, project.duration))
+                last_lyric, _ = line_match.positions[max(line_match.positions)]
+                bar, beat = time_to_beat(project, min(last_lyric.end, project.duration))
                 cursor = bar if beat <= 1.01 else bar + 1
                 cursor = max(1, cursor)
             continue
@@ -617,6 +767,7 @@ def place_chords(items, matched, repeats, project: Project, *, grid: bool, warni
             repeated = True
             continue
         seen_runs.append(signature)
+        run_boundaries.append((len(drafts), after_lyric))
         start_bar = _start_bar(project, item.section, cursor, grid, opening)
         opening = False
         if start_bar is None:
@@ -649,6 +800,21 @@ def place_chords(items, matched, repeats, project: Project, *, grid: bool, warni
         warnings.append(UNTIMED_GRID)
     elif missing_position:
         warnings.append(UNTIMED_POSITION)
+    # Several printed rows may refer to different portions of one saved lyric.
+    # End the preceding chord at the next anchor even across that page break.
+    previous_by_lyric = {}
+    boundaries = dict(run_boundaries)
+    after_lyric = None
+    for index, chord in enumerate(drafts):
+        after_lyric = boundaries.get(index, after_lyric)
+        chord.printOrder = index
+        chord.afterLyric = after_lyric
+        if chord.lyricId:
+            after_lyric = chord.lyricId
+            previous = previous_by_lyric.get(chord.lyricId)
+            if previous and previous.start is not None and chord.start is not None:
+                previous.end = max(previous.start, chord.start)
+            previous_by_lyric[chord.lyricId] = chord
     return _sort_chords(drafts, project)
 
 
@@ -675,37 +841,71 @@ def _named_bar(project: Project, section: str | None) -> int | None:
     return None
 
 
-def _from_lyric(item: _Item, lyric, project: Project) -> list[GuitarChord]:
-    placed: list[tuple[int, str]] = []
-    for mark in sorted(item.lyric_chords, key=lambda chord: chord.offset):
-        offset = _project_offset(item.text, mark.offset, lyric.text)
-        if offset is None or (placed and placed[-1][0] == offset):
+def lyric_word_starts(project: Project) -> dict[str, dict[int, float]]:
+    """Use an observed word onset only for the matching text and sung occurrence."""
+    segments_by_text = {}
+    for seg in project.lyricAlignment.detectedSegments:
+        if seg.words:
+            normalized, _ = normalize_with_map(seg.text)
+            segments_by_text.setdefault(normalized, []).append(seg)
+    starts = {}
+    if not segments_by_text:
+        return starts
+    for lyric in project.lyrics:
+        norm, offsets = normalize_with_map(lyric.text)
+        segments = [seg for seg in segments_by_text.get(norm, [])
+                    if seg.end > lyric.start and seg.start < lyric.end]
+        if len(segments) != 1:
             continue
-        placed.append((offset, mark.symbol))
-    length = max(len(lyric.text), 1)
-    span = max(0.0, lyric.end - lyric.start)
-    timed = []
-    for offset, symbol in placed:
-        start = lyric.start + span * (offset / length)
-        start = min(max(start, 0.0), project.duration, lyric.end if lyric.end >= lyric.start else project.duration)
-        timed.append((offset, symbol, start))
+        words = [(word, normalize_with_map(word.text)[0]) for word in segments[0].words]
+        if "".join(text for _, text in words) != norm:
+            continue
+        i = 0
+        onsets = {}
+        for word, text in words:
+            if text and word.confidence >= .65 and lyric.start <= word.start < word.end <= lyric.end:
+                onsets[offsets[i]] = word.start
+            i += len(text)
+        times = list(onsets.values())
+        if times and times == sorted(times):
+            starts[lyric.id] = onsets
+    return starts
+
+
+def lyric_position_time(lyric: Lyric, offset: int, word_starts: dict[str, dict[int, float]]) -> float:
+    onsets = word_starts.get(lyric.id, {})
+    if offset in onsets:
+        return onsets[offset]
+    # Interpolate within the *neighboring* trusted onsets. Combining a fixed
+    # timestamp with a whole-line estimate could place the next chord earlier.
+    left, right = 0, max(1, len(lyric.text))
+    for index in onsets:
+        if index < offset:
+            left = index
+        elif index > offset:
+            right = index
+            break
+    start, end = onsets.get(left, lyric.start), onsets.get(right, lyric.end)
+    return start + (end - start) * (offset - left) / (right - left)
+
+
+def _from_lyric(item: _Item, match: _LineMatch, project: Project, word_starts, warnings) -> list[GuitarChord]:
     drafts = []
-    for index, (offset, symbol, start) in enumerate(timed):
-        end = timed[index + 1][2] if index + 1 < len(timed) else min(lyric.end, project.duration)
-        end = min(max(end, start), project.duration)
-        drafts.append(_candidate(symbol, item.section, lyric_id=lyric.id, offset=offset, start=start, end=end))
+    previous = None
+    for mark in sorted(item.lyric_chords, key=lambda chord: chord.offset):
+        position = match.positions.get(mark.offset)
+        if position is None:
+            continue
+        lyric, offset = position
+        start = min(lyric_position_time(lyric, offset, word_starts), project.duration)
+        if offset and offset not in word_starts.get(lyric.id, {}) and ESTIMATED_TIMING not in warnings:
+            warnings.append(ESTIMATED_TIMING)
+        if previous and previous.lyricId == lyric.id and previous.charOffset == offset:
+            continue
+        previous = _candidate(mark.symbol, item.section, lyric_id=lyric.id, offset=offset, start=None if lyric.timePending else start,
+                              end=None if lyric.timePending else min(lyric.end, project.duration))
+        drafts.append(previous)
     return drafts
-
-
-def _project_offset(pdf_text: str, pdf_offset: int, lyric_text: str) -> int | None:
-    pdf_norm, pdf_map = normalize_with_map(pdf_text)
-    lyric_norm, lyric_map = normalize_with_map(lyric_text)
-    if pdf_norm != lyric_norm or not lyric_map:
-        return None
-    norm_index = next((index for index, original in enumerate(pdf_map) if original >= pdf_offset), None)
-    if norm_index is None:
-        return lyric_map[-1]
-    return lyric_map[norm_index]
 
 
 def _candidate(symbol: str, section: str | None, **fields) -> GuitarChord:

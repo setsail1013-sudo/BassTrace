@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from backend import adapters, audio, storage
 from backend.main import app, run_analysis
-from backend.models import AnalyzeRequest, Chord, KeyAnalysis, Lyric, LyricAnchor, Project, Stem
+from backend.models import AnalyzeRequest, Chord, FinalMark, FinalSheet, KeyAnalysis, Lyric, LyricAnchor, Project, Stem
 from backend.project_features import run_feature
 
 
@@ -122,6 +122,53 @@ class LibraryAnalysisUpgradeTests(unittest.TestCase):
         self.assertTrue(any(c.id == 'manual' and c.label == 'D/F#' for c in result.chords))
         self.assertTrue(any(c.source == 'analysis' for c in result.chords))
         self.assertEqual(result.topTrack, p.topTrack)
+
+    def test_declared_pickups_and_downbeat_are_distinct_during_reanalysis(self):
+        p, _ = self.fixture()
+        p.offset = .75
+        p.lyrics = [Lyric(id='l', text='今天', start=.2, end=2)]
+        p.chords = [
+            Chord(id='c', bar=1, beat=1, pickupTime=.25, label='Bm', source='analysis'),
+            Chord(id='m', bar=1, beat=1, pickupTime=.1, label='G', source='manual'),
+        ]
+        p.finalSheet = FinalSheet(source='analysis', gridVersion=1, marks=[
+            FinalMark(key='grid:c', eventId='c', symbol='Bm', time=.25, kind='lyric',
+                      lyricId='l', offset=0, token='今', edited=True)
+        ])
+        storage.save(p)
+        # Saving a title change from a client unaware of pickupTime must not
+        # silently push both chords onto the downbeat.
+        data = p.model_dump()
+        for chord in data['chords']:
+            chord.pop('pickupTime')
+        data['title'] = 'pickup test'
+        response = self.client.put(f'/api/projects/{p.id}', json=data)
+        self.assertEqual(response.status_code, 200, response.text)
+        with patch.object(audio, 'analyze_harmony', return_value=[
+                Chord(id='downbeat', bar=1, beat=1, label='A', source='analysis')]):
+            run_feature(p.id, 'chords')
+        result = storage.load(p.id)
+        self.assertEqual([(c.id, c.start, c.end) for c in result.chords],
+                         [('m', .1, .25), ('c', .25, .75), ('downbeat', .75, 8)])
+        self.assertEqual(result.finalSheet.marks, p.finalSheet.marks)
+
+    def test_recalculate_harmony_if_downbeat_changes_during_first_draft(self):
+        p, _ = self.fixture()
+        attempted = []
+        def detect(snapshot, *_paths):
+            attempted.append(snapshot.offset)
+            if len(attempted) == 1:
+                current = storage.load(p.id)
+                updated = current.model_copy(update={'offset': .5})
+                storage.save_user_edit(current, updated)
+            return [Chord(id='cue', bar=1, beat=1, label='A' if snapshot.offset else 'G', source='analysis')]
+
+        with patch.object(audio, 'analyze_harmony', side_effect=detect):
+            run_feature(p.id, 'chords')
+        result = storage.load(p.id)
+        self.assertEqual(result.harmonyAnalysis.state, 'complete')
+        self.assertEqual(attempted, [0, .5])
+        self.assertEqual([(c.start, c.label) for c in result.chords], [(.5, 'A')])
 
     def test_key_candidates_protect_manual_key_and_old_client_preserves_new_fields(self):
         p, _ = self.fixture()

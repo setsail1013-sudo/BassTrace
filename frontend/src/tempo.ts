@@ -1,3 +1,23 @@
+import { chordTime, positionChord, positionToTime, timeToPosition, type Project } from './music';
+
+/** The live events, comparison candidates and reference PDF all use one clock. */
+export function remapHarmony(before:Project, next:Project): Project {
+  const regrid = (chords:Project['chords']) =>
+    chords.map(chord=>positionChord(next,chord,chordTime(before,chord)));
+  const guitarChords = before.guitarChords?.map(candidate=>{
+    const time = candidate.start ?? (candidate.bar != null && candidate.beat != null
+      ? positionToTime(before,candidate.bar,candidate.beat) : null);
+    if(time == null) return candidate;
+    const pos = timeToPosition(next,time);
+    // A PDF chord during the pickup has a time but no positive measure number.
+    return {...candidate, start:candidate.start ?? (time>=0 && time<=next.duration ? time : null),
+      bar:pos.bar<1 ? null : pos.bar, beat:pos.bar<1 ? null : pos.beat};
+  });
+  const sheet = before.finalSheet;
+  return {...next, chords:regrid(before.chords), guitarChords,
+    finalSheet:sheet?.analysisChords ? {...sheet,analysisChords:regrid(sheet.analysisChords)} : sheet};
+}
+
 /**
  * Reinterpret a detected beat grid at another BPM without stretching the audio.
  * A ratio of 0.5 keeps every other beat; 2 inserts a beat between each pair.

@@ -121,7 +121,7 @@ export default function LyricAlignment({ p, onAlign, onSeek, onEditLyric, onAcce
 
     {working && <div className="la-progress" role="status"><span>{report?.stage || '正在启动本机歌词任务…'}</span><progress max="100" value={Math.min(100, Math.max(0, report?.progress || 0))} /></div>}
     {(requestError || report?.state === 'error') && <div className="la-message la-error" role="alert"><AlertCircle size={15} /><span>{requestError || report?.error || '歌词分析失败，请检查模型与人声音轨后重试。'}<small>当前歌词和人工校正结果仍保留。</small></span></div>}
-    {!hasVocals ? <p className="la-note">贝斯单轨没有人声，无法自动识别歌词。请导入 LRC，或粘贴 TXT 后试听并手动修正时间。</p> : !report || report.state === 'idle' ? <p className="la-note">尚未获得 AI 对齐结果。普通文本需要识别与核对；LRC 已有逐句时间，可直接导入。</p> : null}
+    {!hasVocals ? <p className="la-note">{p.audioSource==='uploaded_bass'?'独立贝斯没有人声，可导入 LRC 或试听后手动修正时间。':working?'正在等待人声分轨。已导入的 LRC 句首时间会保留。':'当前没有可用的人声分轨。可重新分析歌曲，或点击铅笔手动校时。'}</p> : !report || report.state === 'idle' ? <p className="la-note">尚未获得 AI 对齐结果。普通文本需要识别与核对，LRC 已有逐句时间，可直接导入。</p> : null}
     {(report?.warnings || []).map((warning, index) => <p className="la-message la-warning" key={index}><AlertCircle size={13} />{warning}</p>)}
 
     <details className="la-advanced"><summary>识别设置</summary><div className="la-settings">

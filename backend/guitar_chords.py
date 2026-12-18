@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import logging
+from uuid import uuid4
+from typing import Literal
 
 from fastapi import APIRouter, File, HTTPException, Request, UploadFile
 from pydantic import ValidationError
@@ -14,12 +16,16 @@ from .chord_chart import (
     NO_LYRICS,
     ChartError,
     glyphs_to_candidates,
+    layout_items,
+    match_lyrics,
+    lyric_position_time,
+    lyric_word_starts,
     measure_grid_available,
     merge_guitar_chords,
     normalize_with_map,
 )
 from .chord_pdf import ChartReadError, ChartToolError, extract_glyphs
-from .models import GuitarChord, Model, Project, normalize_chord_symbol, valid_chord_symbol
+from .models import GuitarChord, Lyric, Model, Project, normalize_chord_symbol, valid_chord_symbol
 from .project_features import assert_idle
 from .timeline import beat_to_time
 
@@ -61,20 +67,115 @@ def _prepare(pdf: bytes, project: Project, grid: bool):
     return glyphs_to_candidates(glyphs, project, grid=grid)
 
 
+def _reference_lines(glyphs, project):
+    items = layout_items(glyphs, int(project.meter.split("/")[0]))
+    sung = [i for i, item in enumerate(items) if item.lyric_chords]
+    if not sung:
+        raise ChartError("没有读到和弦下方的歌词，请检查参考谱。")
+    # A page header can repeat in the middle of a score. QR blocks at the
+    # end can produce isolated square glyphs in the OCR text layer.
+    first = next((i + 1 for i, item in enumerate(items[:sung[0]]) if item.kind == "instrumental"), sung[0])
+    lines = []
+    for item in items[first:]:
+        if item.kind != "lyric" or not item.norm:
+            continue
+        text = item.text.strip()
+        if not item.lyric_chords:
+            if "扫码" in text and ("电子版" in text or "打开" in text):
+                if lines and not lines[-1].lyric_chords and set(lines[-1].text.strip()) <= set("回口囗□"):
+                    lines.pop()
+                break
+            if text.startswith(("http://", "https://", "谱由", "曲谱由")) or text.endswith(("吉他和弦谱", "吉他弹唱谱")):
+                continue
+        lines.append(item)
+    return lines
+
+
+@router.post("/api/projects/{project_id}/chords/preview-pdf")
+async def preview_chord_pdf(project_id: str, file: UploadFile = File(...)):
+    project = _project(project_id)
+    payload = await _read_pdf(file)
+    try:
+        glyphs = await run_in_threadpool(extract_glyphs, payload)
+        lines = _reference_lines(glyphs, project)
+        return {"lines": [line.text for line in lines], "revision": project.revision}
+    except (ChartReadError, ChartError, ChartToolError) as exc:
+        raise HTTPException(503 if isinstance(exc, ChartToolError) else 422, exc.detail) from exc
+
+
+def _prepare_with_lyrics(pdf: bytes, project: Project, grid: bool):
+    glyphs = extract_glyphs(pdf)
+    lines = _reference_lines(glyphs, project)
+    matches = {}
+    if project.lyrics:
+        try:
+            matches, _, _ = match_lyrics(lines, project)
+        except ChartError:
+            pass
+    timing = lyric_word_starts(project)
+    adopted = []
+    mapped_positions = {}
+    for index, line in enumerate(lines):
+        match = matches.get(id(line))
+        lyric = None
+        if match and match.matched_chars == len(line.norm):
+            positions = list(match.positions.values())
+            first, left = positions[0]
+            last, right = positions[-1]
+            start = lyric_position_time(first, left, timing)
+            end = lyric_position_time(last, right + 1, timing)
+            if end >= start and not any(l.timePending for l, _ in positions):
+                same = first.id == last.id and normalize_with_map(first.text)[0] == line.norm
+                if same:
+                    lyric = first.model_copy(update={"text": line.text})
+                else:
+                    lyric = Lyric(id=uuid4().hex, text=line.text, start=start, end=end)
+        if lyric is None:
+            at = adopted[-1].end if adopted else 0
+            lyric = Lyric(id=uuid4().hex, text=line.text, start=at, end=at, timePending=True)
+        lyric.order, lyric.chartSection, lyric.locked = index, line.section, True
+        adopted.append(lyric)
+        if match:
+            for new_offset, (old_line, old_offset) in match.positions.items():
+                mapped_positions[(old_line.id, old_offset)] = (lyric, new_offset)
+    if project.finalSheet:
+        removed = set(project.finalSheet.removed)
+        for (old_id, old_offset), (line, offset) in mapped_positions.items():
+            if f"word:{old_id}:{old_offset}" in removed:
+                removed.add(f"word:{line.id}:{offset}")
+        project.finalSheet.removed = sorted(removed)
+        for mark in project.finalSheet.marks:
+            if mark.kind != "lyric":
+                continue
+            target = mapped_positions.get((mark.lyricId, mark.offset))
+            if target is None:
+                mark.kind = "pending"
+                continue
+            line, offset = target
+            mark.lyricId, mark.offset, mark.token = line.id, offset, line.text[offset]
+            mark.time = None if line.timePending else lyric_position_time(line, offset, timing)
+    project.lyrics = adopted
+    return glyphs_to_candidates(glyphs, project, grid=grid)
+
+
 @router.post("/api/projects/{project_id}/chords/import-pdf", response_model=GuitarChordImportResponse)
-async def import_chord_pdf(project_id: str, file: UploadFile = File(...)):
+async def import_chord_pdf(project_id: str, file: UploadFile = File(...),
+                           lyricSource: Literal["existing", "pdf"] = "existing", expectedRevision: int | None = None):
     with storage.LOCK:
         project = _project(project_id)
         assert_idle(project)
         revision = project.revision
+        if expectedRevision is not None and expectedRevision != revision:
+            raise HTTPException(409, "工程已更新，请重新打开导入窗口。")
         lyrics = _lyric_snapshot(project)
         grid = measure_grid_available(project, storage.edit_flags(project.id))
         snapshot = project.model_copy(deep=True)
     payload = await _read_pdf(file)
-    if not any(normalize_with_map(lyric.text)[0] for lyric in snapshot.lyrics):
+    if lyricSource == "existing" and not any(normalize_with_map(lyric.text)[0] for lyric in snapshot.lyrics):
         raise HTTPException(422, NO_LYRICS)
     try:
-        draft = await run_in_threadpool(_prepare, payload, snapshot, grid)
+        prepare = _prepare_with_lyrics if lyricSource == "pdf" else _prepare
+        draft = await run_in_threadpool(prepare, payload, snapshot, grid)
     except ChartToolError as exc:
         raise HTTPException(503, exc.detail) from exc
     except (ChartReadError, ChartError) as exc:
@@ -87,10 +188,20 @@ async def import_chord_pdf(project_id: str, file: UploadFile = File(...)):
         if latest.revision != revision or _lyric_snapshot(latest) != lyrics:
             raise HTTPException(409, "工程已被更新，请重新加载后导入。")
         assert_idle(latest)
+        if lyricSource == "pdf":
+            previous = latest.model_copy(deep=True)
+            latest.lyrics = snapshot.lyrics
+            latest.finalSheet = snapshot.finalSheet
+            latest.lyricsOriginal = "\n".join(line.text for line in latest.lyrics)
+            storage.release_stale_guitar_links(previous, latest)
+            ids = {line.id for line in latest.lyrics}
+            latest.lyricAnchors = [anchor for anchor in latest.lyricAnchors if anchor.lyricId in ids]
+            latest.lyricAlignment.lines = []
         merged = merge_guitar_chords(latest.guitarChords, draft.chords, latest)
         warnings = list(draft.warnings)
         if merged.collided:
             warnings.append(COLLISION_WARNING)
+        latest.chartReviewLyrics = draft.review_ids
         latest.guitarChords = merged.chords
         latest.revision += 1
         storage.save(latest)
@@ -255,9 +366,7 @@ def _snap_lyric_time(chord: GuitarChord, project: Project) -> None:
     if chord.lyricId is None or chord.charOffset is None:
         return
     lyric = next(item for item in project.lyrics if item.id == chord.lyricId)
-    length = max(len(lyric.text), 1)
-    span = max(0.0, lyric.end - lyric.start)
-    start = lyric.start + span * (chord.charOffset / length)
+    start = lyric_position_time(lyric, chord.charOffset, lyric_word_starts(project))
     chord.start = min(max(start, 0.0), project.duration)
     if chord.end is None or chord.end < chord.start:
         chord.end = min(max(lyric.end, chord.start), project.duration)
